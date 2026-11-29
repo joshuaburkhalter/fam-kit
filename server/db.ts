@@ -13,6 +13,12 @@ const dbPath =
 
 let dbInstance: Database | null = null;
 
+function hashPasswordLocal(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
 export async function getDb(): Promise<Database> {
   if (dbInstance) return dbInstance;
 
@@ -66,7 +72,7 @@ function initSchema(db: Database) {
       color TEXT NOT NULL DEFAULT '#10b981',
       role TEXT NOT NULL DEFAULT 'Parent',
       householdId TEXT NOT NULL,
-      password TEXT NOT NULL DEFAULT 'password123',
+      password TEXT NOT NULL DEFAULT '',
       createdAt TEXT
     );
 
@@ -562,10 +568,17 @@ function initSchema(db: Database) {
     `);
   } catch {}
   try {
-    db.run(`ALTER TABLE users ADD COLUMN password TEXT DEFAULT 'password123'`);
+    db.run(`ALTER TABLE users ADD COLUMN password TEXT DEFAULT ''`);
   } catch {}
   try {
-    db.run(`UPDATE users SET password = 'password123' WHERE password IS NULL OR password = ''`);
+    const usersWithoutPassword = db.exec("SELECT id FROM users WHERE password IS NULL OR password = ''");
+    if (usersWithoutPassword.length > 0 && usersWithoutPassword[0].values) {
+      for (const row of usersWithoutPassword[0].values) {
+        const uid = String(row[0]);
+        const randomHash = hashPasswordLocal(crypto.randomBytes(24).toString('hex'));
+        db.run(`UPDATE users SET password = ? WHERE id = ?`, [randomHash, uid]);
+      }
+    }
   } catch {}
   try {
     db.run(`UPDATE users SET avatar = '' WHERE avatar IS NOT NULL AND avatar NOT LIKE 'data:image%' AND avatar NOT LIKE 'http%'`);
@@ -604,8 +617,10 @@ function initSchema(db: Database) {
         let candidate = base;
         let counter = 1;
         while (true) {
-          const check = db.exec(`SELECT COUNT(*) FROM users WHERE username = '${candidate}' AND id != '${id}'`);
-          const existingCount = (check[0]?.values[0]?.[0] as number) || 0;
+          const stmt = db.prepare('SELECT COUNT(*) FROM users WHERE username = ? AND id != ?');
+          stmt.bind([candidate, id]);
+          const existingCount = stmt.step() ? Number(stmt.get()[0] || 0) : 0;
+          stmt.free();
           if (existingCount === 0) break;
           counter++;
           candidate = `${base}${counter}`;
@@ -781,9 +796,9 @@ function initSchema(db: Database) {
     // 2. Ensure Joshua's account username is strictly 'joshuaburkhalter' and role is Admin
     const joshuaRows = db.exec(`
       SELECT id FROM users 
-      WHERE LOWER(username) IN ('joshua', 'joshuaburkhalter') 
+      WHERE LOWER(username) = 'joshuaburkhalter'
          OR LOWER(email) IN ('joshua@redpointaudio.com', 'joshuaburkhalter@gmail.com')
-         OR LOWER(name) = 'joshua'
+         OR id IN ('u1', 'u_1788884573046', 'u_joshua')
     `);
     if ((joshuaRows[0]?.values?.length || 0) > 0) {
       const joshId = String(joshuaRows[0].values[0][0]);
@@ -796,11 +811,16 @@ function initSchema(db: Database) {
       `, [joshId]);
     } else {
       const defaultHousehold = db.exec("SELECT id FROM households ORDER BY id ASC LIMIT 1");
-      const hid = (defaultHousehold[0]?.values[0]?.[0] as string) || 'fam_default_1';
-      db.run(`
-        INSERT INTO users (id, name, username, email, avatar, color, role, householdId, password, createdAt)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `, ['u_joshua', 'Joshua', 'joshuaburkhalter', 'joshua@redpointaudio.com', '👨‍💻', '#10b981', 'Admin', hid, 'password123', new Date().toISOString()]);
+      const hid = defaultHousehold[0]?.values?.[0]?.[0] as string | undefined;
+      if (hid) {
+        const initialAdminPass =
+          (process.env.ADMIN_INITIAL_PASSWORD || '').trim() ||
+          (process.env.NODE_ENV === 'production' ? crypto.randomBytes(24).toString('hex') : 'password123');
+        db.run(`
+          INSERT INTO users (id, name, username, email, avatar, color, role, householdId, password, createdAt)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `, ['u_joshua', 'Joshua', 'joshuaburkhalter', 'joshua@redpointaudio.com', '👨‍💻', '#10b981', 'Admin', hid, hashPasswordLocal(initialAdminPass), new Date().toISOString()]);
+      }
     }
   } catch (err) {
     console.error('Error ensuring joshuaburkhalter account:', err);
@@ -830,14 +850,9 @@ function initSchema(db: Database) {
 
     const now = new Date().toISOString();
     const defaultCodes = [
-      ['HB3-7X9K-2M4P', '3 Months Complimentary Full Access', 3, 100, now, '3 Month Master Pass'],
-      ['HB6-8W4R-9Q1Z', '6 Months Complimentary Full Access', 6, 100, now, '6 Month Master Pass'],
-      ['HBL-5T2N-8B7C', 'Lifetime VIP Complimentary Access', null, 100, now, 'Lifetime Master Pass'],
-      ['HOMEBASEVIP', 'Lifetime VIP Master Pass', null, 500, now, 'VIP Master Pass'],
-      ['FAMILYVIP', 'Lifetime VIP Family Access', null, 500, now, 'VIP Family Pass'],
-      ['VIP2026', 'Complimentary Family Access Pass', null, 500, now, 'VIP 2026 Pass'],
-      ['BETA2026', 'Closed Beta Early Access Pass', null, 1000, now, 'Beta 2026 Master Pass'],
-      ['BETA', 'Closed Beta Tester Pass', null, 1000, now, 'Beta Tester Pass'],
+      [generateSecureVoucherCode('HB3'), '3 Months Complimentary Full Access', 3, 1, now, null],
+      [generateSecureVoucherCode('HB6'), '6 Months Complimentary Full Access', 6, 1, now, null],
+      [generateSecureVoucherCode('HBL'), 'Lifetime VIP Complimentary Access', null, 1, now, null],
     ];
 
     if (!isSeeded && promoCount === 0) {
@@ -944,48 +959,6 @@ export function healHouseholdSubscriptions(db?: Database) {
       WHERE (subscriptionStatus IS NULL OR subscriptionStatus = '' OR subscriptionStatus = 'unpaid')
         AND id IN (SELECT householdId FROM promo_redemptions WHERE householdId IS NOT NULL);
     `);
-
-    // 3. Any household whose members' email or name matches claimedByUserEmail / claimedByUserName / assignedTo in promo_codes
-    targetDb.run(`
-      UPDATE households
-      SET subscriptionStatus = 'active',
-          promoCodeUsed = COALESCE(
-            promoCodeUsed,
-            (
-              SELECT p.code FROM promo_codes p
-              JOIN users u ON u.householdId = households.id
-              WHERE (
-                (u.email IS NOT NULL AND u.email != '' AND LOWER(u.email) = LOWER(p.claimedByUserEmail))
-                OR (u.name IS NOT NULL AND u.name != '' AND LOWER(u.name) = LOWER(p.claimedByUserName))
-                OR (p.assignedTo IS NOT NULL AND p.assignedTo != '' AND (
-                      LOWER(u.name) = LOWER(p.assignedTo)
-                      OR (u.email IS NOT NULL AND LOWER(u.email) = LOWER(p.assignedTo))
-                      OR LOWER(households.name) = LOWER(p.assignedTo)
-                      OR LOWER(households.name) LIKE '%' || LOWER(p.assignedTo) || '%'
-                   ))
-              )
-              AND UPPER(p.code) NOT IN (SELECT UPPER(code) FROM deleted_promo_codes)
-              ORDER BY p.rowid DESC LIMIT 1
-            )
-          ),
-          subscriptionPlan = COALESCE(subscriptionPlan, 'promo_lifetime')
-      WHERE (subscriptionStatus IS NULL OR subscriptionStatus = '' OR subscriptionStatus = 'unpaid')
-        AND EXISTS (
-          SELECT 1 FROM promo_codes p
-          JOIN users u ON u.householdId = households.id
-          WHERE (
-            (u.email IS NOT NULL AND u.email != '' AND LOWER(u.email) = LOWER(p.claimedByUserEmail))
-            OR (u.name IS NOT NULL AND u.name != '' AND LOWER(u.name) = LOWER(p.claimedByUserName))
-            OR (p.assignedTo IS NOT NULL AND p.assignedTo != '' AND (
-                  LOWER(u.name) = LOWER(p.assignedTo)
-                  OR (u.email IS NOT NULL AND LOWER(u.email) = LOWER(p.assignedTo))
-                  OR LOWER(households.name) = LOWER(p.assignedTo)
-                  OR LOWER(households.name) LIKE '%' || LOWER(p.assignedTo) || '%'
-               ))
-          )
-          AND UPPER(p.code) NOT IN (SELECT UPPER(code) FROM deleted_promo_codes)
-        );
-    `);
   } catch (err) {
     console.error('Error in healHouseholdSubscriptions:', err);
   }
@@ -1040,7 +1013,10 @@ function seedDemoData(db: Database) {
 
   db.run(`INSERT INTO households (id, name, inviteCode, createdAt, subscriptionStatus, subscriptionPlan) VALUES (?, ?, ?, ?, ?, ?)`, [householdId, 'My Family', demoInviteCode, now, 'active', 'lifetime_founder']);
 
-  db.run(`INSERT INTO users (id, name, username, email, avatar, color, role, householdId, password) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, ['u1', 'Joshua', 'joshuaburkhalter', 'joshua@redpointaudio.com', '👨‍💻', '#10b981', 'Admin', householdId, 'password123']);
+  const initialDemoPass =
+    (process.env.ADMIN_INITIAL_PASSWORD || '').trim() ||
+    (process.env.NODE_ENV === 'production' ? crypto.randomBytes(24).toString('hex') : 'password123');
+  db.run(`INSERT INTO users (id, name, username, email, avatar, color, role, householdId, password) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, ['u1', 'Joshua', 'joshuaburkhalter', 'joshua@redpointaudio.com', '👨‍💻', '#10b981', 'Admin', householdId, hashPasswordLocal(initialDemoPass)]);
 
   createDefaultAisles(householdId, db);
 
@@ -1201,5 +1177,37 @@ export function execute(sql: string, params: any[] = []) {
   } catch (err) {
     console.error('Database execute error:', err, 'SQL:', sql, 'Params:', safeParams);
     throw err;
+  }
+}
+
+const fallbackAppSecrets = new Map<string, string>();
+
+/**
+ * Retrieve or generate and persist an application secret in app_metadata.
+ */
+export function getOrCreateAppSecret(key: string): string {
+  if (!dbInstance) {
+    if (!fallbackAppSecrets.has(key)) {
+      fallbackAppSecrets.set(key, crypto.randomBytes(32).toString('hex'));
+    }
+    return fallbackAppSecrets.get(key)!;
+  }
+
+  try {
+    dbInstance.run('CREATE TABLE IF NOT EXISTS app_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    const row = queryOne<{ value: string }>('SELECT value FROM app_metadata WHERE key = ?', [key]);
+    if (row?.value) {
+      return row.value;
+    }
+    const generated = fallbackAppSecrets.get(key) || crypto.randomBytes(32).toString('hex');
+    execute('INSERT OR REPLACE INTO app_metadata (key, value) VALUES (?, ?)', [key, generated]);
+    fallbackAppSecrets.set(key, generated);
+    return generated;
+  } catch (err) {
+    console.error(`Failed to read/persist app secret "${key}":`, err);
+    if (!fallbackAppSecrets.has(key)) {
+      fallbackAppSecrets.set(key, crypto.randomBytes(32).toString('hex'));
+    }
+    return fallbackAppSecrets.get(key)!;
   }
 }

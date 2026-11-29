@@ -1,12 +1,60 @@
 import { queryOne, queryAll, execute, saveDb } from './db.js';
+import { assertSafeHaUrl } from './ssrf.js';
+import { sendPushNotificationToHousehold } from './push.js';
+
+const SAFE_IMAGE_TYPES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+]);
+const MAX_PROXY_IMAGE_BYTES = 15 * 1024 * 1024;
+const HA_PUSH_COOLDOWN_MS = 3000;
+
+async function haFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  await assertSafeHaUrl(url);
+  const res = await fetch(url, { ...init, redirect: 'manual' });
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error('Home Assistant redirects are not permitted for security reasons.');
+  }
+  return res;
+}
 
 export interface EntityCustomization {
   name?: string;
   icon?: string;
   category?: string;
+  notifyOnStateChange?: boolean;
+  notifyStates?: string[];
 }
 
 export type EntityCustomizationsMap = Record<string, EntityCustomization>;
+
+function parseEntityCustomizations(raw?: string | null): EntityCustomizationsMap {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {}
+  return {};
+}
+
+function hasAnyNotifyRule(map: EntityCustomizationsMap): boolean {
+  return Object.values(map).some((c) => Boolean(c?.notifyOnStateChange));
+}
+
+function formatHaStateLabel(state: string, unit?: string): string {
+  const lower = state.toLowerCase();
+  if (lower === 'not_home') return 'Away';
+  if (lower === 'home') return 'Home';
+  const suffix = unit ? ` ${unit}` : '';
+  return `${state}${suffix}`;
+}
 
 export interface HomeAssistantConfigRow {
   id: string;
@@ -182,8 +230,10 @@ export async function testHomeAssistantConnection(
   };
 
   try {
+    await assertSafeHaUrl(url);
+
     // 1. Ping the basic API root
-    const rootRes = await fetch(`${url}/api/`, {
+    const rootRes = await haFetch(`${url}/api/`, {
       method: 'GET',
       headers,
       signal: AbortSignal.timeout(9000),
@@ -197,7 +247,7 @@ export async function testHomeAssistantConnection(
     }
 
     // 2. Fetch states to check entity count
-    const statesRes = await fetch(`${url}/api/states`, {
+    const statesRes = await haFetch(`${url}/api/states`, {
       method: 'GET',
       headers,
       signal: AbortSignal.timeout(10000),
@@ -306,8 +356,8 @@ export async function saveHomeAssistantConfig(
 
   execute(
     `INSERT OR REPLACE INTO home_assistant_config (
-      id, householdId, haUrl, haToken, enabled, lastConnectedAt, entityCount, createdAt, updatedAt
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, householdId, haUrl, haToken, enabled, lastConnectedAt, entityCount, visibleEntityIds, entityCustomizations, createdAt, updatedAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       householdId,
@@ -316,6 +366,8 @@ export async function saveHomeAssistantConfig(
       enabled ? 1 : 0,
       now,
       testResult.entityCount,
+      existing ? (existing.visibleEntityIds ?? null) : null,
+      existing ? (existing.entityCustomizations ?? null) : null,
       existing ? existing.createdAt : now,
       now,
     ]
@@ -324,6 +376,12 @@ export async function saveHomeAssistantConfig(
 
   // Reset WebSocket bridge with new credentials
   disconnectHouseholdWebSocket(householdId);
+  if (enabled && existing?.entityCustomizations) {
+    const existingMap = parseEntityCustomizations(existing.entityCustomizations);
+    if (hasAnyNotifyRule(existingMap)) {
+      getOrCreateHouseholdBridge(householdId).setHasNotificationRules(true);
+    }
+  }
 
   return {
     configured: true,
@@ -399,21 +457,35 @@ export function saveHomeAssistantEntityCustomization(
   );
   if (!row) throw new Error('Home Assistant is not configured for this household');
 
-  let currentMap: Record<string, EntityCustomization> = {};
-  try {
-    if (row.entityCustomizations) {
-      const parsed = JSON.parse(row.entityCustomizations);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) currentMap = parsed;
-    }
-  } catch {}
+  const currentMap = parseEntityCustomizations(row.entityCustomizations);
 
-  if (!customization || (!customization.name && !customization.icon && !customization.category)) {
+  const cleanName = customization?.name?.trim() || '';
+  const cleanIcon = customization?.icon?.trim() || '';
+  const cleanCategory = customization?.category?.trim() || '';
+  const notifyOnStateChange = Boolean(customization?.notifyOnStateChange);
+  const cleanNotifyStates = Array.isArray(customization?.notifyStates)
+    ? Array.from(
+        new Set(
+          customization!.notifyStates
+            .map((s) => (typeof s === 'string' ? s.trim().toLowerCase() : ''))
+            .filter(Boolean)
+        )
+      ).slice(0, 20)
+    : [];
+
+  if (!customization || (!cleanName && !cleanIcon && !cleanCategory && !notifyOnStateChange)) {
     delete currentMap[entityId];
   } else {
     currentMap[entityId] = {
-      ...(customization.name?.trim() ? { name: customization.name.trim() } : {}),
-      ...(customization.icon?.trim() ? { icon: customization.icon.trim() } : {}),
-      ...(customization.category?.trim() ? { category: customization.category.trim() } : {}),
+      ...(cleanName ? { name: cleanName } : {}),
+      ...(cleanIcon ? { icon: cleanIcon } : {}),
+      ...(cleanCategory ? { category: cleanCategory } : {}),
+      ...(notifyOnStateChange
+        ? {
+            notifyOnStateChange: true,
+            ...(cleanNotifyStates.length > 0 ? { notifyStates: cleanNotifyStates } : {}),
+          }
+        : {}),
     };
   }
 
@@ -424,10 +496,18 @@ export function saveHomeAssistantEntityCustomization(
   );
   saveDb();
 
-  // Instantly broadcast to all connected family members
-  const bridge = householdBridges.get(householdId);
-  if (bridge) {
-    bridge.broadcast('config_updated', { entityCustomizations: currentMap });
+  // Instantly broadcast to all connected family members and keep WebSocket alive if alerts are active
+  const hasRules = hasAnyNotifyRule(currentMap);
+  if (hasRules && row.enabled) {
+    const activeBridge = getOrCreateHouseholdBridge(householdId);
+    activeBridge.setHasNotificationRules(true);
+    activeBridge.broadcast('config_updated', { entityCustomizations: currentMap });
+  } else {
+    const existingBridge = householdBridges.get(householdId);
+    if (existingBridge) {
+      existingBridge.setHasNotificationRules(false);
+      existingBridge.broadcast('config_updated', { entityCustomizations: currentMap });
+    }
   }
 
   return {
@@ -451,7 +531,7 @@ export async function fetchHomeAssistantStates(householdId: string): Promise<Hom
     'Content-Type': 'application/json',
   };
 
-  const res = await fetch(`${row.haUrl}/api/states`, {
+  const res = await haFetch(`${row.haUrl}/api/states`, {
     method: 'GET',
     headers,
     signal: AbortSignal.timeout(10000),
@@ -471,20 +551,6 @@ export async function fetchHomeAssistantStates(householdId: string): Promise<Hom
     if (formatted) {
       filtered.push(formatted);
     }
-  }
-
-  // Debug log for buttons and intercom devices
-  const debugIntercoms = rawStates.filter((i: any) => {
-    const s = ((i.entity_id || '') + ' ' + (i.attributes?.friendly_name || '')).toLowerCase();
-    return s.includes('2n') || s.includes('verso') || s.includes('relay') || (i.entity_id || '').startsWith('button.');
-  });
-  if (debugIntercoms.length > 0) {
-    console.log('[HomeAssistant Intercom/Button Entities]', JSON.stringify(debugIntercoms.map((i: any) => ({
-      entity_id: i.entity_id,
-      state: i.state,
-      friendly_name: i.attributes?.friendly_name,
-      restored: i.attributes?.restored
-    }))));
   }
 
   // Domain sort priority for logical dashboard grouping
@@ -546,12 +612,38 @@ export async function callHomeAssistantService(
   const cleanDomain = (domain || '').trim().toLowerCase();
   const cleanService = (service || '').trim().toLowerCase();
 
+  if (!ALLOWED_DOMAINS.has(cleanDomain)) {
+    throw new Error(`Home Assistant domain "${cleanDomain}" is not allowed.`);
+  }
+  if (!/^[a-z0-9_]+$/.test(cleanService)) {
+    throw new Error('Invalid Home Assistant service name.');
+  }
+
+  if (serviceData && serviceData.entity_id !== undefined) {
+    const rawEntityIds = Array.isArray(serviceData.entity_id)
+      ? serviceData.entity_id
+      : typeof serviceData.entity_id === 'string'
+        ? serviceData.entity_id.split(',').map((s) => s.trim()).filter(Boolean)
+        : null;
+    if (!rawEntityIds || rawEntityIds.length === 0) {
+      throw new Error('Invalid Home Assistant entity_id.');
+    }
+    for (const eid of rawEntityIds) {
+      if (typeof eid !== 'string' || !/^[a-z0-9_]+\.[a-z0-9_]+$/.test(eid)) {
+        throw new Error('Invalid Home Assistant entity_id format.');
+      }
+      if (eid.split('.')[0] !== cleanDomain) {
+        throw new Error('Home Assistant entity_id domain mismatch.');
+      }
+    }
+  }
+
   const headers = {
     Authorization: `Bearer ${row.haToken}`,
     'Content-Type': 'application/json',
   };
 
-  const res = await fetch(`${row.haUrl}/api/services/${cleanDomain}/${cleanService}`, {
+  const res = await haFetch(`${row.haUrl}/api/services/${cleanDomain}/${cleanService}`, {
     method: 'POST',
     headers,
     body: JSON.stringify(serviceData || {}),
@@ -584,9 +676,30 @@ class HouseholdSocketBridge {
   private isConnecting = false;
   private isConnected = false;
   private reconnectAttempts = 0;
+  private hasNotificationRules = false;
+  private lastPushNotified = new Map<string, { state: string; at: number }>();
 
   constructor(householdId: string) {
     this.householdId = householdId;
+  }
+
+  public setHasNotificationRules(hasRules: boolean) {
+    this.hasNotificationRules = hasRules;
+    if (hasRules) {
+      if (this.graceTimeout) {
+        clearTimeout(this.graceTimeout);
+        this.graceTimeout = null;
+      }
+      if (!this.isConnected && !this.isConnecting) {
+        this.connect();
+      }
+    } else if (this.listeners.size === 0 && !this.graceTimeout) {
+      this.graceTimeout = setTimeout(() => {
+        if (this.listeners.size === 0 && !this.hasNotificationRules) {
+          this.disconnect();
+        }
+      }, 60000);
+    }
   }
 
   public addListener(listener: HomeAssistantEventListener) {
@@ -607,10 +720,10 @@ class HouseholdSocketBridge {
 
   public removeListener(listener: HomeAssistantEventListener) {
     this.listeners.delete(listener);
-    if (this.listeners.size === 0) {
-      // Disconnect socket after 60 seconds if no clients are viewing the dashboard
+    if (this.listeners.size === 0 && !this.hasNotificationRules) {
+      // Disconnect socket after 60 seconds if no clients are viewing and no alert rules are active
       this.graceTimeout = setTimeout(() => {
-        if (this.listeners.size === 0) {
+        if (this.listeners.size === 0 && !this.hasNotificationRules) {
           this.disconnect();
         }
       }, 60000);
@@ -627,7 +740,7 @@ class HouseholdSocketBridge {
     }
   }
 
-  public connect() {
+  public async connect() {
     if (this.isConnecting || this.isConnected) return;
     this.isConnecting = true;
 
@@ -640,6 +753,19 @@ class HouseholdSocketBridge {
     if (!row || !row.haUrl || !row.haToken) {
       this.isConnecting = false;
       this.broadcast('status', { status: 'disconnected', reason: 'Not configured or disabled' });
+      return;
+    }
+
+    try {
+      await assertSafeHaUrl(row.haUrl);
+    } catch (err: any) {
+      this.isConnecting = false;
+      this.broadcast('status', { status: 'disconnected', reason: err?.message || 'Blocked Home Assistant URL' });
+      return;
+    }
+
+    if (this.listeners.size === 0 && !this.hasNotificationRules) {
+      this.isConnecting = false;
       return;
     }
 
@@ -680,7 +806,7 @@ class HouseholdSocketBridge {
       this.isConnected = false;
       this.stopPing();
       this.broadcast('status', { status: 'disconnected', code: event.code, reason: event.reason });
-      if (this.listeners.size > 0) {
+      if (this.listeners.size > 0 || this.hasNotificationRules) {
         this.scheduleReconnect();
       }
     };
@@ -728,6 +854,7 @@ class HouseholdSocketBridge {
         const formatted = formatHaStateToEntity(data.new_state);
         if (formatted) {
           this.broadcast('state_changed', { entity: formatted });
+          this.maybeSendStateChangePush(data.old_state?.state, formatted);
         }
       }
       return;
@@ -736,6 +863,68 @@ class HouseholdSocketBridge {
     if (msg.type === 'pong') {
       // Heartbeat acknowledged
       return;
+    }
+  }
+
+  private maybeSendStateChangePush(oldStateRaw: any, entity: HomeAssistantEntity) {
+    try {
+      const newState = String(entity.state ?? '').trim();
+      const oldState =
+        oldStateRaw !== undefined && oldStateRaw !== null ? String(oldStateRaw).trim() : '';
+
+      if (!newState || !oldState || newState === oldState) return;
+      if (
+        newState === 'unavailable' ||
+        newState === 'unknown' ||
+        oldState === 'unavailable' ||
+        oldState === 'unknown'
+      ) {
+        return;
+      }
+
+      const row = queryOne<{ enabled: number; entityCustomizations?: string | null }>(
+        'SELECT enabled, entityCustomizations FROM home_assistant_config WHERE householdId = ? AND enabled = 1',
+        [this.householdId]
+      );
+      if (!row) return;
+
+      const customMap = parseEntityCustomizations(row.entityCustomizations);
+      const custom = customMap[entity.entity_id];
+      if (!custom?.notifyOnStateChange) return;
+
+      if (Array.isArray(custom.notifyStates) && custom.notifyStates.length > 0) {
+        const matchesFilter = custom.notifyStates.some(
+          (s) => typeof s === 'string' && s.trim().toLowerCase() === newState.toLowerCase()
+        );
+        if (!matchesFilter) return;
+      }
+
+      const now = Date.now();
+      const prevNotif = this.lastPushNotified.get(entity.entity_id);
+      if (prevNotif && (prevNotif.state === newState || now - prevNotif.at < HA_PUSH_COOLDOWN_MS)) {
+        return;
+      }
+      this.lastPushNotified.set(entity.entity_id, { state: newState, at: now });
+
+      const unit = entity.attributes?.unit_of_measurement;
+      const oldLabel = formatHaStateLabel(oldState, unit);
+      const newLabel = formatHaStateLabel(newState, unit);
+      const displayName = custom.name || entity.friendly_name || entity.entity_id;
+
+      sendPushNotificationToHousehold(
+        this.householdId,
+        {
+          title: displayName,
+          body: `Changed from ${oldLabel} to ${newLabel}`,
+          url: '/?tab=home',
+          tag: `ha-state-${entity.entity_id}`,
+        },
+        { category: 'home_assistant' }
+      ).catch((err) => {
+        console.error(`Failed sending HA state push for ${entity.entity_id}:`, err);
+      });
+    } catch (err) {
+      console.error('Error in maybeSendStateChangePush:', err);
     }
   }
 
@@ -767,7 +956,7 @@ class HouseholdSocketBridge {
     const delay = Math.min(1000 * Math.pow(1.5, this.reconnectAttempts), 30000);
     this.reconnectTimeout = setTimeout(() => {
       this.reconnectTimeout = null;
-      if (this.listeners.size > 0) {
+      if (this.listeners.size > 0 || this.hasNotificationRules) {
         this.connect();
       }
     }, delay);
@@ -830,6 +1019,30 @@ export function disconnectHouseholdWebSocket(householdId: string) {
   }
 }
 
+/**
+ * Connect background Home Assistant WebSockets for households with active state-change notification rules
+ */
+export function initBackgroundHomeAssistantNotifications() {
+  try {
+    const rows = queryAll<{ householdId: string; entityCustomizations?: string | null }>(
+      'SELECT householdId, entityCustomizations FROM home_assistant_config WHERE enabled = 1'
+    );
+    let started = 0;
+    for (const row of rows) {
+      const map = parseEntityCustomizations(row.entityCustomizations);
+      if (hasAnyNotifyRule(map)) {
+        getOrCreateHouseholdBridge(row.householdId).setHasNotificationRules(true);
+        started++;
+      }
+    }
+    if (started > 0) {
+      console.log(`🏠 Background Home Assistant notification monitor active for ${started} household(s)`);
+    }
+  } catch (err) {
+    console.error('Failed to initialize background HA notification monitors:', err);
+  }
+}
+
 
 /**
  * Securely proxy images from Home Assistant (e.g. person profile avatars, camera snapshots)
@@ -874,7 +1087,11 @@ export async function proxyHomeAssistantImage(
     }
   }
 
-  const res = await fetch(resolved.toString(), {
+  if (resolved.username || resolved.password) {
+    throw new Error('Embedded credentials in media URL are not permitted.');
+  }
+
+  const res = await haFetch(resolved.toString(), {
     headers: {
       Authorization: `Bearer ${row.haToken}`,
     },
@@ -885,10 +1102,49 @@ export async function proxyHomeAssistantImage(
     throw new Error(`Failed to fetch image from Home Assistant (${res.status}): ${res.statusText}`);
   }
 
-  const contentType = res.headers.get('content-type') || 'image/jpeg';
-  const arrayBuf = await res.arrayBuffer();
+  const rawContentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (!SAFE_IMAGE_TYPES.has(rawContentType)) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`Unsupported Home Assistant media type: ${rawContentType || 'unknown'}`);
+  }
+
+  const contentLengthHeader = res.headers.get('content-length');
+  if (contentLengthHeader) {
+    const declaredSize = Number(contentLengthHeader);
+    if (!Number.isNaN(declaredSize) && declaredSize > MAX_PROXY_IMAGE_BYTES) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error('Home Assistant media exceeds maximum allowed size of 15MB.');
+    }
+  }
+
+  const reader = res.body?.getReader();
+  let buffer: Buffer;
+  if (reader) {
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_PROXY_IMAGE_BYTES) {
+          await reader.cancel().catch(() => {});
+          throw new Error('Home Assistant media exceeds maximum allowed size of 15MB.');
+        }
+        chunks.push(value);
+      }
+    }
+    buffer = Buffer.concat(chunks.map((c) => Buffer.from(c)), totalBytes);
+  } else {
+    const arrayBuf = await res.arrayBuffer();
+    if (arrayBuf.byteLength > MAX_PROXY_IMAGE_BYTES) {
+      throw new Error('Home Assistant media exceeds maximum allowed size of 15MB.');
+    }
+    buffer = Buffer.from(arrayBuf);
+  }
+
   return {
-    buffer: Buffer.from(arrayBuf),
-    contentType,
+    buffer,
+    contentType: rawContentType,
   };
 }

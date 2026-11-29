@@ -31,11 +31,30 @@ export interface GoogleCalendarEntry {
 export const calendarTimeZoneCache = new Map<string, string>();
 export const calendarAccessRoleCache = new Map<string, string>();
 
+function calCacheKey(householdId: string, userId: string, calendarId: string): string {
+  return `${householdId}:${userId}:${calendarId}`;
+}
+
+function getVerifiedUserSyncRecord(householdId: string, userId: string): GoogleSyncRecord | undefined {
+  if (!householdId || !userId) return undefined;
+  const userRow = queryOne<{ householdId: string | null }>('SELECT householdId FROM users WHERE id = ?', [userId]);
+  if (!userRow || userRow.householdId !== householdId) {
+    return undefined;
+  }
+  return queryOne<GoogleSyncRecord>(
+    'SELECT * FROM user_google_sync WHERE userId = ? AND householdId = ?',
+    [userId, householdId]
+  );
+}
+
 /**
  * Checks if a calendar is known to be writable (owner or writer)
  */
-export function isCalendarWritable(calendarId: string): boolean {
-  const role = calendarAccessRoleCache.get(calendarId);
+export function isCalendarWritable(calendarId: string, householdId?: string, userId?: string): boolean {
+  const role =
+    householdId && userId
+      ? calendarAccessRoleCache.get(calCacheKey(householdId, userId, calendarId))
+      : undefined;
   if (role) {
     return role === 'owner' || role === 'writer';
   }
@@ -128,9 +147,12 @@ export async function handleGoogleAuthCallback(
       throw new Error('Missing householdId or userId in OAuth state.');
     }
 
-    // Resolve householdId from the user's primary record if exists
-    const userRow = queryOne<{ householdId: string }>('SELECT householdId FROM users WHERE id = ?', [userId]);
-    const householdId = userRow?.householdId || rawHouseholdId;
+    // Resolve householdId from the user's primary record — user must exist and belong to a household
+    const userRow = queryOne<{ householdId: string | null }>('SELECT householdId FROM users WHERE id = ?', [userId]);
+    if (!userRow || !userRow.householdId) {
+      throw new Error('Invalid user or missing household membership for OAuth callback.');
+    }
+    const householdId = userRow.householdId;
 
     // Exchange auth code for tokens
     const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
@@ -186,8 +208,8 @@ export async function handleGoogleAuthCallback(
     const now = new Date().toISOString();
 
     const existing = queryOne<GoogleSyncRecord>(
-      'SELECT * FROM user_google_sync WHERE userId = ? OR (userId = ? AND householdId = ?)',
-      [userId, userId, householdId]
+      'SELECT * FROM user_google_sync WHERE userId = ? AND householdId = ?',
+      [userId, householdId]
     );
 
     if (!refreshToken && existing?.refreshToken) {
@@ -289,21 +311,7 @@ export async function getUserGoogleCalendars(
   householdId: string,
   userId: string
 ): Promise<{ calendars: GoogleCalendarEntry[]; error?: string }> {
-  let record = queryOne<GoogleSyncRecord>(
-    'SELECT * FROM user_google_sync WHERE userId = ? AND householdId = ?',
-    [userId, householdId]
-  );
-
-  if (!record) {
-    record = queryOne<GoogleSyncRecord>(
-      'SELECT * FROM user_google_sync WHERE userId = ?',
-      [userId]
-    );
-    if (record) {
-      execute('UPDATE user_google_sync SET householdId = ? WHERE id = ?', [householdId, record.id]);
-      saveDb();
-    }
-  }
+  const record = getVerifiedUserSyncRecord(householdId, userId);
 
   if (!record) {
     return { calendars: [], error: 'User is not connected to Google Calendar' };
@@ -356,10 +364,10 @@ export async function getUserGoogleCalendars(
 
     const calendars: GoogleCalendarEntry[] = (data.items || []).map((cal: any) => {
       if (cal.id && cal.timeZone) {
-        calendarTimeZoneCache.set(cal.id, cal.timeZone);
+        calendarTimeZoneCache.set(calCacheKey(householdId, userId, cal.id), cal.timeZone);
       }
       if (cal.id && cal.accessRole) {
-        calendarAccessRoleCache.set(cal.id, cal.accessRole);
+        calendarAccessRoleCache.set(calCacheKey(householdId, userId, cal.id), cal.accessRole);
       }
       const isSelected = selectedSet.has(cal.id) || (Boolean(cal.primary) && selectedSet.has('primary'));
       const assigned = memberMap[cal.id] !== undefined ? memberMap[cal.id] : userId;
@@ -393,25 +401,19 @@ export async function updateUserSelectedCalendars(
   memberMapParam?: Record<string, string | null>
 ): Promise<{ success: boolean; syncedCount: number; error?: string }> {
   try {
-    let record = queryOne<GoogleSyncRecord>(
-      'SELECT * FROM user_google_sync WHERE userId = ? AND householdId = ?',
-      [userId, householdId]
-    );
-
-    if (!record) {
-      record = queryOne<GoogleSyncRecord>(
-        'SELECT * FROM user_google_sync WHERE userId = ?',
-        [userId]
-      );
-      if (record) {
-        execute('UPDATE user_google_sync SET householdId = ? WHERE id = ?', [householdId, record.id]);
-        saveDb();
-      }
-    }
+    const record = getVerifiedUserSyncRecord(householdId, userId);
 
     if (!record) {
       return { success: false, syncedCount: 0, error: 'User is not connected' };
     }
+
+    const validMemberIds = new Set(
+      queryAll<{ id: string }>('SELECT id FROM users WHERE householdId = ?', [householdId]).map((u) => u.id)
+    );
+    const sanitizeMemberAssignment = (rawId: string | null | undefined): string | null => {
+      if (!rawId || rawId === 'family') return null;
+      return validMemberIds.has(rawId) ? rawId : userId;
+    };
 
     let cleanIds: string[] = [];
     let memberMap: Record<string, string | null> = {};
@@ -420,37 +422,62 @@ export async function updateUserSelectedCalendars(
       const typedSelections = calendarSelections as Array<{ calendarId: string; assignedMemberId?: string | null }>;
       cleanIds = Array.from(new Set(typedSelections.map((s) => s.calendarId.trim()).filter(Boolean)));
       for (const s of typedSelections) {
-        memberMap[s.calendarId] = s.assignedMemberId ?? null;
+        memberMap[s.calendarId] = sanitizeMemberAssignment(s.assignedMemberId);
       }
     } else {
       cleanIds = Array.from(new Set((calendarSelections as string[]).map((id) => id.trim()).filter(Boolean)));
-      if (memberMapParam) memberMap = memberMapParam;
+      if (memberMapParam) {
+        for (const [k, v] of Object.entries(memberMapParam)) {
+          memberMap[k] = sanitizeMemberAssignment(v);
+        }
+      }
     }
 
     const idsJson = JSON.stringify(cleanIds);
     const mapJson = JSON.stringify(memberMap);
 
     execute(
-      'UPDATE user_google_sync SET selectedCalendarIds = ?, calendarMemberMap = ? WHERE id = ?',
-      [idsJson, mapJson, record.id]
+      'UPDATE user_google_sync SET selectedCalendarIds = ?, calendarMemberMap = ? WHERE id = ? AND householdId = ?',
+      [idsJson, mapJson, record.id, householdId]
     );
     saveDb();
 
-    // Purge events from unselected calendars for this user
+    // Collect calendar IDs still active for other connected members in this same household
+    const otherHouseholdKeepSet = new Set<string>();
+    const otherSyncRecords = queryAll<{ selectedCalendarIds: string | null; selectedCalendarId: string | null }>(
+      'SELECT selectedCalendarIds, selectedCalendarId FROM user_google_sync WHERE householdId = ? AND userId != ?',
+      [householdId, userId]
+    );
+    for (const other of otherSyncRecords) {
+      if (other.selectedCalendarIds) {
+        try {
+          const parsed = JSON.parse(other.selectedCalendarIds);
+          if (Array.isArray(parsed)) parsed.forEach((cid: any) => cid && otherHouseholdKeepSet.add(String(cid)));
+        } catch {}
+      } else if (other.selectedCalendarId) {
+        otherHouseholdKeepSet.add(other.selectedCalendarId);
+      }
+    }
+
+    // Purge events from unselected calendars within this household
     if (cleanIds.length === 0) {
       execute(
         'DELETE FROM calendar_events WHERE householdId = ? AND assignedMemberId = ? AND isGoogleEvent = 1',
         [householdId, userId]
       );
     } else {
-      const existingEvents = queryAll<{ id: string; googleCalendarId: string | null }>(
-        'SELECT id, googleCalendarId FROM calendar_events WHERE householdId = ? AND isGoogleEvent = 1',
+      const existingEvents = queryAll<{ id: string; googleCalendarId: string | null; assignedMemberId: string | null }>(
+        'SELECT id, googleCalendarId, assignedMemberId FROM calendar_events WHERE householdId = ? AND isGoogleEvent = 1',
         [householdId]
       );
       const keepSet = new Set(cleanIds);
       for (const ev of existingEvents) {
-        if (ev.googleCalendarId && !keepSet.has(ev.googleCalendarId)) {
-          execute('DELETE FROM calendar_events WHERE id = ?', [ev.id]);
+        if (
+          ev.googleCalendarId &&
+          !keepSet.has(ev.googleCalendarId) &&
+          !otherHouseholdKeepSet.has(ev.googleCalendarId)
+        ) {
+          execute('DELETE FROM calendar_events WHERE id = ? AND householdId = ?', [ev.id, householdId]);
         }
       }
     }
@@ -473,21 +500,7 @@ export async function syncUserGoogleCalendar(
   householdId: string,
   userId: string
 ): Promise<{ syncedCount: number; error?: string }> {
-  let record = queryOne<GoogleSyncRecord>(
-    'SELECT * FROM user_google_sync WHERE userId = ? AND householdId = ?',
-    [userId, householdId]
-  );
-
-  if (!record) {
-    record = queryOne<GoogleSyncRecord>(
-      'SELECT * FROM user_google_sync WHERE userId = ?',
-      [userId]
-    );
-    if (record) {
-      execute('UPDATE user_google_sync SET householdId = ? WHERE id = ?', [householdId, record.id]);
-      saveDb();
-    }
-  }
+  const record = getVerifiedUserSyncRecord(householdId, userId);
 
   if (!record) {
     return { syncedCount: 0, error: 'User is not connected to Google Calendar' };
@@ -537,17 +550,26 @@ export async function syncUserGoogleCalendar(
     if (listRes.ok) {
       const listData = (await listRes.json()) as { items?: any[] };
       (listData.items || []).forEach((cal) => {
-        if (cal.id && cal.timeZone) calendarTimeZoneCache.set(cal.id, cal.timeZone);
-        if (cal.id && cal.accessRole) calendarAccessRoleCache.set(cal.id, cal.accessRole);
+        if (cal.id && cal.timeZone) calendarTimeZoneCache.set(calCacheKey(householdId, userId, cal.id), cal.timeZone);
+        if (cal.id && cal.accessRole) calendarAccessRoleCache.set(calCacheKey(householdId, userId, cal.id), cal.accessRole);
       });
     }
   } catch {}
+
+  const cleanHousehold = householdId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const validHouseholdMemberIds = new Set(
+    queryAll<{ id: string }>('SELECT id FROM users WHERE householdId = ?', [householdId]).map((u) => u.id)
+  );
 
   for (const calId of calendarIds) {
     // Determine which member this calendar belongs to
     let assignedMemberId: string | null = userId;
     if (memberMap[calId] !== undefined) {
-      assignedMemberId = memberMap[calId] && memberMap[calId] !== 'family' ? memberMap[calId] : null;
+      const candidate = memberMap[calId];
+      assignedMemberId =
+        candidate && candidate !== 'family' && validHouseholdMemberIds.has(candidate)
+          ? candidate
+          : null;
     }
 
     const seenActiveGoogleEventIds = new Set<string>();
@@ -598,12 +620,16 @@ export async function syncUserGoogleCalendar(
 
         for (const item of items) {
           try {
+            const cleanItemId = item.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+            const id = `gcal_${cleanHousehold}_${cleanItemId}`;
+            const legacyId = `gcal_${cleanItemId}`;
+
             if (!item.id || item.status === 'cancelled') {
-              // Delete cancelled event if it exists in Homebase
+              // Delete cancelled event if it exists in Homebase for this household
               if (item.id) {
                 execute(
-                  'DELETE FROM calendar_events WHERE householdId = ? AND (googleEventId = ? OR id = ?)',
-                  [householdId, item.id, `gcal_${item.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`]
+                  'DELETE FROM calendar_events WHERE householdId = ? AND (googleEventId = ? OR id = ? OR id = ?)',
+                  [householdId, item.id, id, legacyId]
                 );
               }
               continue;
@@ -633,8 +659,6 @@ export async function syncUserGoogleCalendar(
 
             if (!date) continue;
 
-            const id = `gcal_${item.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-
             const existingEvent = queryOne<{
               id: string;
               updatedAt?: string;
@@ -644,8 +668,8 @@ export async function syncUserGoogleCalendar(
               endTime?: string;
               title?: string;
             }>(
-              'SELECT id, updatedAt, createdAt, date, startTime, endTime, title FROM calendar_events WHERE id = ? OR (householdId = ? AND googleEventId = ?)',
-              [id, householdId, item.id]
+              'SELECT id, updatedAt, createdAt, date, startTime, endTime, title FROM calendar_events WHERE householdId = ? AND (id = ? OR googleEventId = ? OR id = ?)',
+              [householdId, id, item.id, legacyId]
             );
 
             if (existingEvent) {
@@ -669,7 +693,10 @@ export async function syncUserGoogleCalendar(
                   existingEvent.endTime !== endTime ||
                   existingEvent.title !== title;
                 if (dateMismatch) {
-                  const fullLocal = queryOne('SELECT * FROM calendar_events WHERE id = ?', [existingEvent.id]);
+                  const fullLocal = queryOne('SELECT * FROM calendar_events WHERE id = ? AND householdId = ?', [
+                    existingEvent.id,
+                    householdId,
+                  ]);
                   if (fullLocal) {
                     updateEventInGoogleCalendar(fullLocal).catch((e) =>
                       console.warn('[Google Sync] Background sync local to Google failed:', e)
@@ -692,13 +719,26 @@ export async function syncUserGoogleCalendar(
                      googleEventId = ?,
                      isGoogleEvent = 1,
                      updatedAt = ?
-                 WHERE id = ?`,
-                [title, description, date, startTime, endTime, location, assignedMemberId, calId, item.id, item.updated || nowIso, existingEvent.id]
+                 WHERE id = ? AND householdId = ?`,
+                [title, description, date, startTime, endTime, location, assignedMemberId, calId, item.id, item.updated || nowIso, existingEvent.id, householdId]
               );
             } else {
               execute(
-                `INSERT OR REPLACE INTO calendar_events (id, title, description, date, startTime, endTime, category, location, assignedMemberId, householdId, isGoogleEvent, googleEventId, googleCalendarId, createdAt, updatedAt)
-                 VALUES (?, ?, ?, ?, ?, ?, 'Google Calendar', ?, ?, ?, 1, ?, ?, ?, ?)`,
+                `INSERT INTO calendar_events (id, title, description, date, startTime, endTime, category, location, assignedMemberId, householdId, isGoogleEvent, googleEventId, googleCalendarId, createdAt, updatedAt)
+                 VALUES (?, ?, ?, ?, ?, ?, 'Google Calendar', ?, ?, ?, 1, ?, ?, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET
+                   title = excluded.title,
+                   description = excluded.description,
+                   date = excluded.date,
+                   startTime = excluded.startTime,
+                   endTime = excluded.endTime,
+                   location = excluded.location,
+                   assignedMemberId = excluded.assignedMemberId,
+                   googleEventId = excluded.googleEventId,
+                   googleCalendarId = excluded.googleCalendarId,
+                   isGoogleEvent = 1,
+                   updatedAt = excluded.updatedAt
+                 WHERE calendar_events.householdId = excluded.householdId`,
                 [id, title, description, date, startTime, endTime, location, assignedMemberId, householdId, item.id, calId, nowIso, item.updated || nowIso]
               );
             }
@@ -725,7 +765,7 @@ export async function syncUserGoogleCalendar(
 
           for (const localEv of localEvents) {
             if (localEv.googleEventId && !seenActiveGoogleEventIds.has(localEv.googleEventId)) {
-              execute('DELETE FROM calendar_events WHERE id = ?', [localEv.id]);
+              execute('DELETE FROM calendar_events WHERE id = ? AND householdId = ?', [localEv.id, householdId]);
               console.log(`[Google Sync] Removed deleted event from Homebase: "${localEv.title}" (${localEv.googleEventId})`);
             }
           }
@@ -755,8 +795,17 @@ export async function syncAllConnectedHouseholdCalendars(
 ): Promise<{ totalSynced: number }> {
   try {
     const records = targetHouseholdId
-      ? queryAll<GoogleSyncRecord>('SELECT * FROM user_google_sync WHERE householdId = ?', [targetHouseholdId])
-      : queryAll<GoogleSyncRecord>('SELECT * FROM user_google_sync');
+      ? queryAll<GoogleSyncRecord>(
+          `SELECT s.* FROM user_google_sync s
+           INNER JOIN users u ON u.id = s.userId
+           WHERE s.householdId = ? AND u.householdId = ?`,
+          [targetHouseholdId, targetHouseholdId]
+        )
+      : queryAll<GoogleSyncRecord>(
+          `SELECT s.* FROM user_google_sync s
+           INNER JOIN users u ON u.id = s.userId
+           WHERE s.householdId = u.householdId`
+        );
 
     let totalSynced = 0;
     for (const rec of records) {
@@ -787,9 +836,13 @@ export async function syncAllConnectedHouseholdCalendars(
  */
 export function disconnectUserGoogleCalendar(householdId: string, userId: string): { success: boolean } {
   try {
-    execute('DELETE FROM user_google_sync WHERE userId = ?', [userId]);
+    const userRow = queryOne<{ householdId: string | null }>('SELECT householdId FROM users WHERE id = ?', [userId]);
+    if (!userRow || userRow.householdId !== householdId) {
+      return { success: false };
+    }
+    execute('DELETE FROM user_google_sync WHERE userId = ? AND householdId = ?', [userId, householdId]);
     execute(
-      'DELETE FROM calendar_events WHERE (householdId = ? OR 1=1) AND assignedMemberId = ? AND isGoogleEvent = 1',
+      'DELETE FROM calendar_events WHERE householdId = ? AND assignedMemberId = ? AND isGoogleEvent = 1',
       [householdId, userId]
     );
     saveDb();
@@ -810,23 +863,11 @@ export function getHouseholdGoogleSyncStatus(householdId: string): Array<{
   selectedCalendarCount: number;
   lastSyncedAt: string | null;
 }> {
-  // Auto-heal any records where userId belongs to this household
-  try {
-    execute(
-      `UPDATE user_google_sync 
-       SET householdId = ? 
-       WHERE userId IN (SELECT id FROM users WHERE householdId = ?) 
-         AND householdId != ?`,
-      [householdId, householdId, householdId]
-    );
-    saveDb();
-  } catch {}
-
   const records = queryAll<GoogleSyncRecord>(
-    `SELECT userId, googleEmail, selectedCalendarIds, selectedCalendarId, lastSyncedAt 
-     FROM user_google_sync 
-     WHERE householdId = ? 
-        OR userId IN (SELECT id FROM users WHERE householdId = ?)`,
+    `SELECT s.userId, s.googleEmail, s.selectedCalendarIds, s.selectedCalendarId, s.lastSyncedAt
+     FROM user_google_sync s
+     INNER JOIN users u ON u.id = s.userId
+     WHERE s.householdId = ? AND u.householdId = ?`,
     [householdId, householdId]
   );
 
@@ -887,12 +928,12 @@ function pickFirstCalendarId(rec: GoogleSyncRecord): string {
 
   // 1. Prefer primary or user's email if writable
   const primaryOrEmail = candidates.find(
-    (id) => (id === 'primary' || id === rec.googleEmail) && isCalendarWritable(id)
+    (id) => (id === 'primary' || id === rec.googleEmail) && isCalendarWritable(id, rec.householdId, rec.userId)
   );
   if (primaryOrEmail) return primaryOrEmail;
 
   // 2. Otherwise find the first candidate that is writable
-  const writableCandidate = candidates.find((id) => isCalendarWritable(id));
+  const writableCandidate = candidates.find((id) => isCalendarWritable(id, rec.householdId, rec.userId));
   if (writableCandidate) return writableCandidate;
 
   // 3. Fallback to rec.googleEmail or 'primary'
@@ -910,9 +951,9 @@ export function resolveTargetGoogleCalendar(
   if (!householdId) return null;
 
   const records = queryAll<GoogleSyncRecord>(
-    `SELECT * FROM user_google_sync 
-     WHERE householdId = ? 
-        OR userId IN (SELECT id FROM users WHERE householdId = ?)`,
+    `SELECT s.* FROM user_google_sync s
+     INNER JOIN users u ON u.id = s.userId
+     WHERE s.householdId = ? AND u.householdId = ?`,
     [householdId, householdId]
   );
 
@@ -925,7 +966,7 @@ export function resolveTargetGoogleCalendar(
         try {
           const map = JSON.parse(rec.calendarMemberMap);
           for (const [calId, mappedMemberId] of Object.entries(map)) {
-            if (mappedMemberId === event.assignedMemberId && isCalendarWritable(calId)) {
+            if (mappedMemberId === event.assignedMemberId && isCalendarWritable(calId, householdId, rec.userId)) {
               return { record: rec, calendarId: calId };
             }
           }
@@ -948,7 +989,7 @@ export function resolveTargetGoogleCalendar(
         try {
           const map = JSON.parse(creatorRec.calendarMemberMap);
           for (const [calId, mapped] of Object.entries(map)) {
-            if ((mapped === 'family' || mapped === null) && isCalendarWritable(calId)) {
+            if ((mapped === 'family' || mapped === null) && isCalendarWritable(calId, householdId, creatorRec.userId)) {
               return { record: creatorRec, calendarId: calId };
             }
           }
@@ -964,7 +1005,7 @@ export function resolveTargetGoogleCalendar(
       try {
         const map = JSON.parse(rec.calendarMemberMap);
         for (const [calId, mapped] of Object.entries(map)) {
-          if (mapped === 'family' && isCalendarWritable(calId)) {
+          if (mapped === 'family' && isCalendarWritable(calId, householdId, rec.userId)) {
             return { record: rec, calendarId: calId };
           }
         }
@@ -979,9 +1020,15 @@ export function resolveTargetGoogleCalendar(
 /**
  * Get the timeZone of a Google Calendar (from cache or Google Calendar API)
  */
-export async function getCalendarTimeZone(calendarId: string, accessToken?: string): Promise<string> {
-  if (calendarTimeZoneCache.has(calendarId)) {
-    return calendarTimeZoneCache.get(calendarId)!;
+export async function getCalendarTimeZone(
+  calendarId: string,
+  accessToken?: string,
+  householdId?: string,
+  userId?: string
+): Promise<string> {
+  const key = householdId && userId ? calCacheKey(householdId, userId, calendarId) : null;
+  if (key && calendarTimeZoneCache.has(key)) {
+    return calendarTimeZoneCache.get(key)!;
   }
 
   if (accessToken) {
@@ -992,7 +1039,9 @@ export async function getCalendarTimeZone(calendarId: string, accessToken?: stri
       if (res.ok) {
         const data = (await res.json()) as { timeZone?: string };
         if (data.timeZone) {
-          calendarTimeZoneCache.set(calendarId, data.timeZone);
+          if (key) {
+            calendarTimeZoneCache.set(key, data.timeZone);
+          }
           return data.timeZone;
         }
       }
@@ -1123,7 +1172,7 @@ export async function pushEventToGoogleCalendar(
     return null;
   }
 
-  const calTz = await getCalendarTimeZone(target.calendarId, accessToken);
+  const calTz = await getCalendarTimeZone(target.calendarId, accessToken, target.record.householdId, target.record.userId);
   const targetTz = calTz || clientTimeZone || event.timezone || 'America/Chicago';
   const resource = buildGoogleEventResource(event, targetTz);
   const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(target.calendarId)}/events`;
@@ -1142,13 +1191,13 @@ export async function pushEventToGoogleCalendar(
       const errText = await res.text();
       // If target calendar is read-only, cache and retry with user's primary/email calendar
       if (res.status === 403 && (errText.includes('requiredAccessLevel') || errText.includes('writer access'))) {
-        calendarAccessRoleCache.set(target.calendarId, 'reader');
+        calendarAccessRoleCache.set(calCacheKey(target.record.householdId, target.record.userId, target.calendarId), 'reader');
         const fallbackCalId = target.record.googleEmail || 'primary';
         if (target.calendarId !== fallbackCalId && target.calendarId !== 'primary') {
           console.warn(
             `[pushEventToGoogleCalendar] Calendar "${target.calendarId}" is read-only. Retrying push with primary "${fallbackCalId}"...`
           );
-          const fallbackTz = await getCalendarTimeZone(fallbackCalId, accessToken);
+          const fallbackTz = await getCalendarTimeZone(fallbackCalId, accessToken, target.record.householdId, target.record.userId);
           const fallbackResource = buildGoogleEventResource(event, fallbackTz || targetTz);
           const retryUrl = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(fallbackCalId)}/events`;
           try {
@@ -1170,8 +1219,8 @@ export async function pushEventToGoogleCalendar(
                        googleCalendarId = ?,
                        isGoogleEvent = 1,
                        updatedAt = ?
-                   WHERE id = ?`,
-                  [retryGcal.id, fallbackCalId, nowIso, event.id]
+                   WHERE id = ? AND householdId = ?`,
+                  [retryGcal.id, fallbackCalId, nowIso, event.id, event.householdId]
                 );
                 saveDb();
                 return { googleEventId: retryGcal.id, googleCalendarId: fallbackCalId };
@@ -1200,8 +1249,8 @@ export async function pushEventToGoogleCalendar(
            googleCalendarId = ?,
            isGoogleEvent = 1,
            updatedAt = ?
-       WHERE id = ?`,
-      [gcalEvent.id, target.calendarId, nowIso, event.id]
+       WHERE id = ? AND householdId = ?`,
+      [gcalEvent.id, target.calendarId, nowIso, event.id, event.householdId]
     );
     saveDb();
 
@@ -1216,10 +1265,14 @@ export async function pushEventToGoogleCalendar(
  * Update an existing event in Google Calendar
  */
 export async function updateEventInGoogleCalendar(event: any, clientTimeZone?: string): Promise<boolean> {
-  if (!event || !event.id) return false;
+  if (!event || !event.id || !event.householdId) return false;
 
-  const dbEvent = queryOne<any>('SELECT * FROM calendar_events WHERE id = ?', [event.id]);
-  const fullEvent = { ...dbEvent, ...event };
+  const dbEvent = queryOne<any>('SELECT * FROM calendar_events WHERE id = ? AND householdId = ?', [
+    event.id,
+    event.householdId,
+  ]);
+  if (!dbEvent) return false;
+  const fullEvent = { ...dbEvent, ...event, householdId: dbEvent.householdId };
 
   const googleEventId = fullEvent.googleEventId;
   const googleCalendarId = fullEvent.googleCalendarId;
@@ -1230,19 +1283,21 @@ export async function updateEventInGoogleCalendar(event: any, clientTimeZone?: s
     return Boolean(pushed);
   }
 
-  // Find the sync record that has access to this calendar or in this household
+  // Find the sync record that has access to this calendar in this household
   let record = queryOne<GoogleSyncRecord>(
-    `SELECT * FROM user_google_sync 
-     WHERE (householdId = ? OR userId IN (SELECT id FROM users WHERE householdId = ?))
-       AND (selectedCalendarIds LIKE ? OR selectedCalendarId = ? OR calendarMemberMap LIKE ?)
+    `SELECT s.* FROM user_google_sync s
+     INNER JOIN users u ON u.id = s.userId
+     WHERE s.householdId = ? AND u.householdId = ?
+       AND (s.selectedCalendarIds LIKE ? OR s.selectedCalendarId = ? OR s.calendarMemberMap LIKE ?)
      LIMIT 1`,
     [fullEvent.householdId, fullEvent.householdId, `%${googleCalendarId}%`, googleCalendarId, `%${googleCalendarId}%`]
   );
 
   if (!record) {
     record = queryOne<GoogleSyncRecord>(
-      `SELECT * FROM user_google_sync 
-       WHERE householdId = ? OR userId IN (SELECT id FROM users WHERE householdId = ?)
+      `SELECT s.* FROM user_google_sync s
+       INNER JOIN users u ON u.id = s.userId
+       WHERE s.householdId = ? AND u.householdId = ?
        LIMIT 1`,
       [fullEvent.householdId, fullEvent.householdId]
     );
@@ -1253,7 +1308,7 @@ export async function updateEventInGoogleCalendar(event: any, clientTimeZone?: s
   const accessToken = await getValidAccessToken(record);
   if (!accessToken) return false;
 
-  const calTz = await getCalendarTimeZone(googleCalendarId, accessToken);
+  const calTz = await getCalendarTimeZone(googleCalendarId, accessToken, fullEvent.householdId, record.userId);
   const targetTz = calTz || clientTimeZone || fullEvent.timezone || 'America/Chicago';
   const resource = buildGoogleEventResource(fullEvent, targetTz, true);
   const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(
@@ -1280,7 +1335,7 @@ export async function updateEventInGoogleCalendar(event: any, clientTimeZone?: s
       }
       // If 403 (calendar is read-only), re-push or move to user's writable primary calendar
       if (res.status === 403 && (errText.includes('requiredAccessLevel') || errText.includes('writer access'))) {
-        calendarAccessRoleCache.set(googleCalendarId, 'reader');
+        calendarAccessRoleCache.set(calCacheKey(fullEvent.householdId, record.userId, googleCalendarId), 'reader');
         const fallbackCalId = record.googleEmail || 'primary';
         if (googleCalendarId !== fallbackCalId) {
           console.warn(`[updateEventInGoogleCalendar] Calendar "${googleCalendarId}" is read-only. Retrying push with primary "${fallbackCalId}"...`);
@@ -1297,7 +1352,11 @@ export async function updateEventInGoogleCalendar(event: any, clientTimeZone?: s
     }
 
     const nowIso = new Date().toISOString();
-    execute('UPDATE calendar_events SET updatedAt = ? WHERE id = ?', [nowIso, event.id]);
+    execute('UPDATE calendar_events SET updatedAt = ? WHERE id = ? AND householdId = ?', [
+      nowIso,
+      event.id,
+      fullEvent.householdId,
+    ]);
     saveDb();
     return true;
   } catch (err) {
@@ -1310,29 +1369,31 @@ export async function updateEventInGoogleCalendar(event: any, clientTimeZone?: s
  * Delete an event from Google Calendar
  */
 export async function deleteEventFromGoogleCalendar(eventId: string, householdId?: string): Promise<boolean> {
-  if (!eventId) return false;
+  if (!eventId || !householdId) return false;
 
-  const event = queryOne<any>('SELECT * FROM calendar_events WHERE id = ?', [eventId]);
+  const event = queryOne<any>('SELECT * FROM calendar_events WHERE id = ? AND householdId = ?', [eventId, householdId]);
   if (!event || !event.googleEventId || !event.googleCalendarId) {
     return false;
   }
 
-  const hId = householdId || event.householdId;
+  const hId = householdId;
   const googleCalendarId = event.googleCalendarId;
   const googleEventId = event.googleEventId;
 
   let record = queryOne<GoogleSyncRecord>(
-    `SELECT * FROM user_google_sync 
-     WHERE (householdId = ? OR userId IN (SELECT id FROM users WHERE householdId = ?))
-       AND (selectedCalendarIds LIKE ? OR selectedCalendarId = ? OR calendarMemberMap LIKE ?)
+    `SELECT s.* FROM user_google_sync s
+     INNER JOIN users u ON u.id = s.userId
+     WHERE s.householdId = ? AND u.householdId = ?
+       AND (s.selectedCalendarIds LIKE ? OR s.selectedCalendarId = ? OR s.calendarMemberMap LIKE ?)
      LIMIT 1`,
     [hId, hId, `%${googleCalendarId}%`, googleCalendarId, `%${googleCalendarId}%`]
   );
 
   if (!record) {
     record = queryOne<GoogleSyncRecord>(
-      `SELECT * FROM user_google_sync 
-       WHERE householdId = ? OR userId IN (SELECT id FROM users WHERE householdId = ?)
+      `SELECT s.* FROM user_google_sync s
+       INNER JOIN users u ON u.id = s.userId
+       WHERE s.householdId = ? AND u.householdId = ?
        LIMIT 1`,
       [hId, hId]
     );

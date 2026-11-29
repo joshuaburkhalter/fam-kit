@@ -53,7 +53,7 @@ export const clearCalendarCache = () => {
   calendarCache = null;
 };
 
-export const CalendarPage: React.FC = () => {
+export const CalendarPage: React.FC = React.memo(() => {
   const { currentUser, household, users } = usePWA();
   const [events, setEvents] = useState<CalendarEvent[]>(() => {
     if (calendarCache && household && calendarCache.householdId === household.id) {
@@ -1336,4 +1336,4 @@ export const CalendarPage: React.FC = () => {
       />
     </div>
   );
-};
+});

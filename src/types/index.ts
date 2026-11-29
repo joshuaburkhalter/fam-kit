@@ -442,6 +442,8 @@ export interface EntityCustomization {
   name?: string;
   icon?: string;
   category?: string;
+  notifyOnStateChange?: boolean;
+  notifyStates?: string[];
 }
 
 export interface HomeAssistantConfig {

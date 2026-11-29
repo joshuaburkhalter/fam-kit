@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import type { Household, User, Aisle, HomeAssistantConfig } from '../types';
-import { api } from '../lib/api';
+import { api, onAuthUnauthorized } from '../lib/api';
 import { cleanupReloadUrlParam } from '../lib/reload';
 
 interface PWAContextType {
@@ -158,6 +158,9 @@ const normalizeHousehold = (h: any): Household | null => {
   };
 };
 
+const hasHouseholdOrAdminAccess = (h: any, u: any): boolean =>
+  Boolean(h?.has_active_access || h?.hasActiveAccess || u?.role?.toLowerCase() === 'admin');
+
 const PWAContext = createContext<PWAContextType | undefined>(undefined);
 
 export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -240,10 +243,16 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   useEffect(() => {
-    if (household?.id) {
+    if (household?.id && hasHouseholdOrAdminAccess(household, currentUser)) {
       refreshSmartHomeStatus().catch(() => {});
     }
-  }, [household?.id, refreshSmartHomeStatus]);
+  }, [
+    household?.id,
+    household?.has_active_access,
+    household?.hasActiveAccess,
+    currentUser?.role,
+    refreshSmartHomeStatus,
+  ]);
 
   // Load household members & aisles for active household
   const refreshHouseholdsAndUsers = async () => {
@@ -308,7 +317,7 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       saveDeviceProfile(normUser, res.household?.name);
     }
 
-    if (householdId) {
+    if (householdId && hasHouseholdOrAdminAccess(normH, normUser)) {
       try {
         const [householdUsers, householdAisles] = await Promise.all([
           api.getUsers(householdId),
@@ -359,7 +368,7 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       saveDeviceProfile(normUser, res.household?.name);
     }
 
-    if (householdId) {
+    if (householdId && hasHouseholdOrAdminAccess(normH, normUser)) {
       try {
         const [householdUsers, householdAisles] = await Promise.all([
           api.getUsers(householdId),
@@ -373,17 +382,26 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  const logout = () => {
+  const logout = useCallback(() => {
     localStorage.removeItem('famkit_auth_token');
     localStorage.removeItem('famkit_user_id');
     localStorage.removeItem('famkit_household_id');
     localStorage.removeItem('famkit_household');
     localStorage.removeItem('famkit_current_user');
+    localStorage.removeItem('famkit_has_smart_home');
     setCurrentUserState(null);
     setHouseholdState(null);
     setUsers([]);
     setAisles([]);
-  };
+    setHasSmartHome(false);
+    setSmartHomeConfig(null);
+  }, []);
+
+  useEffect(() => {
+    return onAuthUnauthorized(() => {
+      logout();
+    });
+  }, [logout]);
 
   // Auth Rehydration on mount
   useEffect(() => {
@@ -408,15 +426,17 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               saveDeviceProfile(normUser, h.name);
             }
 
-            try {
-              const [householdUsers, householdAisles] = await Promise.all([
-                api.getUsers(h.id),
-                api.getAisles(h.id),
-              ]);
-              setUsers(householdUsers);
-              setAisles(householdAisles);
-            } catch (fetchErr) {
-              console.warn('Failed to prefetch household users and aisles on initAuth:', fetchErr);
+            if (hasHouseholdOrAdminAccess(normH, normUser)) {
+              try {
+                const [householdUsers, householdAisles] = await Promise.all([
+                  api.getUsers(h.id),
+                  api.getAisles(h.id),
+                ]);
+                setUsers(householdUsers);
+                setAisles(householdAisles);
+              } catch (fetchErr) {
+                console.warn('Failed to prefetch household users and aisles on initAuth:', fetchErr);
+              }
             }
           } else {
             logout();
@@ -424,10 +444,17 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         } catch (err: any) {
           console.warn('Auth check network warning:', err);
           // Only log out if the server explicitly rejected the token with 401
-          if (String(err?.message || err).includes('401')) {
+          if (err?.status === 401 || String(err?.message || err).includes('401')) {
             logout();
           }
         }
+      } else if (
+        localStorage.getItem('famkit_household') ||
+        localStorage.getItem('famkit_household_id') ||
+        localStorage.getItem('famkit_current_user') ||
+        localStorage.getItem('famkit_user_id')
+      ) {
+        logout();
       }
       setIsLoadingAuth(false);
     };
@@ -692,6 +719,10 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (normH) {
         localStorage.setItem('famkit_household', JSON.stringify(normH));
       }
+      if (hasHouseholdOrAdminAccess(normH, currentUser)) {
+        await refreshHouseholdsAndUsers().catch(() => {});
+        refreshSmartHomeStatus().catch(() => {});
+      }
     }
     return res;
   };
@@ -723,6 +754,10 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setHouseholdState(normH);
       if (normH) {
         localStorage.setItem('famkit_household', JSON.stringify(normH));
+      }
+      if (hasHouseholdOrAdminAccess(normH, currentUser)) {
+        await refreshHouseholdsAndUsers().catch(() => {});
+        refreshSmartHomeStatus().catch(() => {});
       }
     }
     return {

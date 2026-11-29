@@ -59,7 +59,7 @@ const AVATAR_COLORS = [
   '#ef4444', // Red
 ];
 
-export const SettingsPage: React.FC<{ onOpenPricing?: () => void }> = ({ onOpenPricing }) => {
+export const SettingsPage: React.FC<{ onOpenPricing?: () => void }> = React.memo(({ onOpenPricing }) => {
   const {
     household,
     users,
@@ -79,6 +79,7 @@ export const SettingsPage: React.FC<{ onOpenPricing?: () => void }> = ({ onOpenP
     autoAudioResponses,
     setAutoAudioResponses,
     aisles,
+    setHousehold,
     refreshAisles,
     refreshHouseholdsAndUsers,
     hasSmartHome,
@@ -603,6 +604,7 @@ export const SettingsPage: React.FC<{ onOpenPricing?: () => void }> = ({ onOpenP
     try {
       setIsJoining(true);
       const res = await api.joinHouseholdByCode(joinCode.trim().toUpperCase(), joinName.trim());
+      setHousehold(res.household as any);
       setShowJoinModal(false);
       setJoinCode('');
       setJoinName('');
@@ -1961,4 +1963,4 @@ export const SettingsPage: React.FC<{ onOpenPricing?: () => void }> = ({ onOpenP
       />
     </div>
   );
-};
+});

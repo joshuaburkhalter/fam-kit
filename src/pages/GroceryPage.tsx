@@ -43,7 +43,7 @@ interface GroceryDataCache {
 
 let groceryDataCache: GroceryDataCache | null = null;
 
-export const GroceryPage: React.FC = () => {
+export const GroceryPage: React.FC = React.memo(() => {
   const { household, currentUser, aisles, refreshAisles } = usePWA();
   const effectiveHouseholdId =
     household?.id ||
@@ -3107,4 +3107,4 @@ export const GroceryPage: React.FC = () => {
       />
     </div>
   );
-};
+});

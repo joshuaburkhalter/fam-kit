@@ -32,12 +32,12 @@ export const MobileNav: React.FC<MobileNavProps> = ({ activeTab, setActiveTab })
             <button
               key={tab.id}
               onClick={() => setActiveTab(tab.id)}
-              className={`flex flex-col items-center justify-center py-1 px-2 sm:px-3 rounded-2xl transition-all duration-200 relative ${
-                isActive ? 'scale-105' : 'text-slate-400 hover:text-slate-200 opacity-70'
+              className={`flex flex-col items-center justify-center py-1 px-2 sm:px-3 rounded-2xl transition-colors duration-75 touch-manipulation relative ${
+                isActive ? '' : 'text-slate-400 hover:text-slate-200 opacity-70'
               }`}
             >
               <div
-                className={`w-10 h-10 rounded-xl flex items-center justify-center transition-all ${
+                className={`w-10 h-10 rounded-xl flex items-center justify-center ${
                   isActive
                     ? 'bg-gradient-to-tr from-emerald-400 to-teal-300 text-slate-950 shadow-lg shadow-emerald-500/20'
                     : 'bg-transparent text-slate-400'

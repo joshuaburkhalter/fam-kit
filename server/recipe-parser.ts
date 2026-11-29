@@ -1,6 +1,6 @@
 import * as cheerio from 'cheerio';
 import { GoogleGenerativeAI, HarmCategory, HarmBlockThreshold } from '@google/generative-ai';
-import { assertSafeExternalUrl } from './ssrf.js';
+import { assertSafeExternalUrl, safeExternalFetch } from './ssrf.js';
 
 export interface ParsedRecipe {
   title: string;
@@ -38,7 +38,7 @@ export async function parseRecipeFromUrl(url: string, geminiApiKey?: string): Pr
 
   let response: Response;
   try {
-    response = await fetch(safeUrl, {
+    response = await safeExternalFetch(safeUrl, {
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
@@ -52,7 +52,7 @@ export async function parseRecipeFromUrl(url: string, geminiApiKey?: string): Pr
     // which websites whitelist so users can unfurl links with original photos & metadata!
     if (!response.ok && (response.status === 402 || response.status === 403)) {
       try {
-        const retryResponse = await fetch(url, {
+        const retryResponse = await safeExternalFetch(safeUrl, {
           headers: {
             'User-Agent': 'Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -66,8 +66,11 @@ export async function parseRecipeFromUrl(url: string, geminiApiKey?: string): Pr
       } catch {}
     }
   } catch (fetchErr: any) {
+    if (/not permitted|restricted IP|Local or internal|Too many redirects/i.test(fetchErr?.message || '')) {
+      throw fetchErr;
+    }
     if (activeKey) {
-      return synthesizeRecipeFromUrlWithAi(url, activeKey);
+      return synthesizeRecipeFromUrlWithAi(safeUrl, activeKey);
     }
     throw fetchErr;
   }

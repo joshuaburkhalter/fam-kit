@@ -226,7 +226,7 @@ export const safeFormatScheduledDate = (dateStr?: string | null): string => {
   }
 };
 
-export const MealsPage: React.FC = () => {
+export const MealsPage: React.FC = React.memo(() => {
   const { household, users, currentUser, apiKey } = usePWA();
   const householdId = household?.id;
   const isMountedRef = useRef(true);
@@ -5510,4 +5510,4 @@ export const MealsPage: React.FC = () => {
       )}
     </div>
   );
-};
+});

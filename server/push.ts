@@ -22,6 +22,7 @@ export type NotificationCategory =
   | 'meal_plans'
   | 'recipes_added'
   | 'assistant_actions'
+  | 'home_assistant'
   | 'feedback_reply'
   | 'test';
 
@@ -67,8 +68,8 @@ export function getNotificationPreferences(
   householdId: string
 ): UserNotificationPreferences {
   const row = queryOne<any>(
-    'SELECT * FROM notification_preferences WHERE userId = ?',
-    [userId]
+    'SELECT * FROM notification_preferences WHERE userId = ? AND householdId = ?',
+    [userId, householdId]
   );
 
   if (!row) {
@@ -97,6 +98,14 @@ export function saveNotificationPreferences(
   householdId: string,
   prefs: Partial<UserNotificationPreferences>
 ): UserNotificationPreferences {
+  const member = queryOne<{ id: string }>(
+    'SELECT id FROM users WHERE id = ? AND householdId = ?',
+    [userId, householdId]
+  );
+  if (!member) {
+    throw new Error('User does not belong to this household.');
+  }
+
   const existing = getNotificationPreferences(userId, householdId);
   const updated: UserNotificationPreferences = {
     ...existing,
@@ -227,7 +236,7 @@ export async function sendPushNotificationToHousehold(
       } catch (err: any) {
         if (err.statusCode === 404 || err.statusCode === 410 || err.statusCode === 401 || err.statusCode === 403) {
           // Prune dead, expired, or invalid key subscriptions
-          execute('DELETE FROM push_subscriptions WHERE id = ?', [sub.id]);
+          execute('DELETE FROM push_subscriptions WHERE id = ? AND householdId = ?', [sub.id, householdId]);
         } else {
           console.error('Failed to send push to subscription:', sub.id, err?.message || err);
         }
@@ -251,10 +260,15 @@ export async function sendPushNotificationToUser(
     let subscriptions: Array<{ id: string; endpoint: string; keys: string; userId: string | null; householdId: string }> = [];
 
     if (userId && userId.trim()) {
-      subscriptions = queryAll<{ id: string; endpoint: string; keys: string; userId: string | null; householdId: string }>(
-        'SELECT * FROM push_subscriptions WHERE userId = ?',
-        [userId.trim()]
-      );
+      subscriptions = options?.householdId
+        ? queryAll<{ id: string; endpoint: string; keys: string; userId: string | null; householdId: string }>(
+            'SELECT * FROM push_subscriptions WHERE userId = ? AND householdId = ?',
+            [userId.trim(), options.householdId]
+          )
+        : queryAll<{ id: string; endpoint: string; keys: string; userId: string | null; householdId: string }>(
+            'SELECT * FROM push_subscriptions WHERE userId = ?',
+            [userId.trim()]
+          );
     }
 
     // Fallback: if no subscriptions found strictly by userId, and householdId is provided, query by householdId

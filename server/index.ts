@@ -35,7 +35,10 @@ import {
   saveHomeAssistantVisibleEntities,
   saveHomeAssistantEntityCustomization,
   proxyHomeAssistantImage,
+  disconnectHouseholdWebSocket,
+  initBackgroundHomeAssistantNotifications,
 } from './home-assistant.js';
+import { attachSondeAgent } from './sonde-agent.mjs';
 import { buildSelectiveAssistantContext } from './assistant-context.js';
 import {
   getGoogleAuthUrl,
@@ -139,12 +142,46 @@ app.use(
   helmet({
     contentSecurityPolicy: false,
     crossOriginEmbedderPolicy: false,
+    referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
   })
 );
 
+const ALLOWED_CORS_ORIGINS = new Set<string>([
+  'https://homebase.skyy.studio',
+  'https://www.homebase.skyy.studio',
+  'https://homebase-atgh.onrender.com',
+  'capacitor://localhost',
+  'ionic://localhost',
+  'https://localhost',
+  'http://localhost',
+]);
+
+for (const rawOrigin of [
+  process.env.APP_URL,
+  ...(process.env.CORS_ALLOWED_ORIGINS ? process.env.CORS_ALLOWED_ORIGINS.split(',') : []),
+]) {
+  const trimmed = (rawOrigin || '').trim();
+  if (!trimmed) continue;
+  try {
+    ALLOWED_CORS_ORIGINS.add(new URL(trimmed).origin);
+  } catch {
+    ALLOWED_CORS_ORIGINS.add(trimmed.replace(/\/+$/, ''));
+  }
+}
+
 app.use(
   cors({
-    origin: true,
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true);
+      if (ALLOWED_CORS_ORIGINS.has(origin)) return callback(null, true);
+      if (
+        process.env.NODE_ENV !== 'production' &&
+        /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)
+      ) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
     credentials: true,
   })
 );
@@ -216,7 +253,7 @@ app.post('/api/subscription/stripe-webhook', express.raw({ type: 'application/js
   }
 });
 
-app.use(express.json({ limit: '50mb' }));
+app.use(express.json({ limit: '15mb' }));
 
 const authRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -272,6 +309,29 @@ app.use('/api', (req, res, next) => {
     return res.status(401).json({ error: 'Authentication required.' });
   }
   (req as any).authUser = user;
+
+  // Enforce closed-beta invite activation server-side unless user is Admin or hitting pre-activation routes
+  if (!isServerAdmin(user)) {
+    const isPreActivationAllowed =
+      req.path === '/auth/me' ||
+      req.path === '/auth/switch-user' ||
+      req.path.startsWith('/subscription/') ||
+      (req.method === 'POST' && req.path === '/family' && req.body?.action === 'join_with_code');
+
+    if (!isPreActivationAllowed) {
+      const hRow = user.householdId
+        ? queryOne('SELECT * FROM households WHERE id = ?', [user.householdId])
+        : null;
+      const formattedH = formatHousehold(hRow);
+      if (!formattedH?.hasActiveAccess) {
+        return res.status(403).json({
+          error: 'Closed beta invite code required to access Homebase.',
+          code: 'BETA_ACCESS_REQUIRED',
+        });
+      }
+    }
+  }
+
   next();
 });
 
@@ -381,38 +441,82 @@ function getAuthUser(req: express.Request) {
     }
   }
 
-  // Graceful fallback for legacy headers or kiosk sessions
-  let fallbackUserId = req.headers['x-user-id'] as string;
-  if (!fallbackUserId && token && !token.includes('.')) {
-    fallbackUserId = token;
-  }
-  if (!fallbackUserId && typeof req.query.userId === 'string') {
-    fallbackUserId = req.query.userId.trim();
-  }
-  if (fallbackUserId && fallbackUserId !== 'undefined') {
-    return queryOne<{ id: string; name: string; username: string; email: string; avatar: string; color: string; role: string; householdId: string }>(
-      'SELECT id, name, username, email, avatar, color, role, householdId FROM users WHERE id = ?',
-      [fallbackUserId]
-    );
-  }
-
   return null;
 }
 
-// Helper: Get active household ID
+// Helper: Get active household ID strictly from verified session user
 function getHouseholdId(req: express.Request): string {
   const user = getAuthUser(req);
-  if (user?.householdId) return user.householdId;
+  return user?.householdId || '';
+}
 
-  const header = req.headers['x-household-id'] as string;
-  if (header && header.trim() && header !== 'undefined') return header.trim();
+// Helper: Check if user is a household Parent or global Admin
+function isParentOrAdmin(user: any): boolean {
+  if (!user) return false;
+  const role = (user.role || '').toLowerCase();
+  return role === 'parent' || role === 'admin';
+}
 
-  if (typeof req.query.householdId === 'string' && req.query.householdId.trim() && req.query.householdId !== 'undefined') {
-    return req.query.householdId.trim();
+// Helper: Verify a member ID belongs to the caller's household before attributing actions
+function sanitizeHouseholdMemberId(householdId: string, candidateId: unknown): string | null {
+  if (!householdId || typeof candidateId !== 'string') return null;
+  const trimmed = candidateId.trim();
+  if (!trimmed) return null;
+  const row = queryOne<{ id: string }>('SELECT id FROM users WHERE id = ? AND householdId = ?', [
+    trimmed,
+    householdId,
+  ]);
+  return row ? row.id : null;
+}
+
+// Helper: Ensure a user always has their own dedicated household (never attach orphans to another household)
+function ensureUserHousehold(user: { id: string; name?: string | null; householdId?: string | null }) {
+  let household = user.householdId
+    ? queryOne<any>('SELECT * FROM households WHERE id = ?', [user.householdId])
+    : null;
+  if (!household) {
+    const newHouseholdId = `fam_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const code = getUniqueInviteCode();
+    const now = new Date().toISOString();
+    execute(
+      'INSERT INTO households (id, name, inviteCode, createdAt, subscriptionStatus, subscriptionPlan) VALUES (?, ?, ?, ?, ?, ?)',
+      [newHouseholdId, `${user.name || 'My'}'s Family`, code, now, 'unpaid', null]
+    );
+    createDefaultAisles(newHouseholdId);
+    execute('UPDATE users SET householdId = ? WHERE id = ?', [newHouseholdId, user.id]);
+    saveDb();
+    household = queryOne<any>('SELECT * FROM households WHERE id = ?', [newHouseholdId]);
   }
+  return household;
+}
 
-  const row = queryOne<{ id: string }>('SELECT id FROM households LIMIT 1');
-  return row?.id || '';
+// Rate limiting failed household invite code attempts: max 8 attempts per 15 minutes
+const failedInviteAttempts = new Map<string, { count: number; lastAttempt: number }>();
+
+function checkInviteRateLimit(key: string): boolean {
+  const now = Date.now();
+  const entry = failedInviteAttempts.get(key);
+  if (!entry) return true;
+  if (now - entry.lastAttempt > 15 * 60 * 1000) {
+    failedInviteAttempts.delete(key);
+    return true;
+  }
+  return entry.count < 8;
+}
+
+function recordFailedInviteAttempt(key: string) {
+  const now = Date.now();
+  const entry = failedInviteAttempts.get(key);
+  if (!entry || now - entry.lastAttempt > 15 * 60 * 1000) {
+    failedInviteAttempts.set(key, { count: 1, lastAttempt: now });
+  } else {
+    entry.count += 1;
+    entry.lastAttempt = now;
+  }
+}
+
+function clearFailedInviteAttempts(key: string) {
+  failedInviteAttempts.delete(key);
 }
 
 export function generateRandomInviteCode(): string {
@@ -531,21 +635,7 @@ app.post('/api/auth/login', (req, res) => {
       } catch {}
     }
 
-    let household = user.householdId ? queryOne('SELECT * FROM households WHERE id = ?', [user.householdId]) : null;
-    if (!household) {
-      // Self-heal: create a dedicated household if orphaned (never attach to another family's household)
-      const newHouseholdId = `fam_${Date.now()}`;
-      const code = getUniqueInviteCode();
-      const now = new Date().toISOString();
-      execute(
-        'INSERT INTO households (id, name, inviteCode, createdAt, subscriptionStatus, subscriptionPlan) VALUES (?, ?, ?, ?, ?, ?)',
-        [newHouseholdId, `${user.name || 'My'}'s Family`, code, now, 'unpaid', null]
-      );
-      createDefaultAisles(newHouseholdId);
-      execute('UPDATE users SET householdId = ? WHERE id = ?', [newHouseholdId, user.id]);
-      household = queryOne('SELECT * FROM households WHERE id = ?', [newHouseholdId]);
-    }
-
+    const household = ensureUserHousehold(user);
     const token = createSessionToken(user.id, household.id);
 
     res.json({
@@ -599,7 +689,15 @@ app.post('/api/auth/register', (req, res) => {
       return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
     }
     const hashedUserPassword = hashPassword(rawUserPassword);
-    const safeRole = typeof role === 'string' && role.trim().toLowerCase() === 'parent' ? 'Parent' : 'Member';
+    const normalizedRoleInput = typeof role === 'string' ? role.trim().toLowerCase() : '';
+    const safeRole =
+      action === 'create_household'
+        ? 'Parent'
+        : normalizedRoleInput === 'parent'
+        ? 'Parent'
+        : normalizedRoleInput === 'child'
+        ? 'Child'
+        : 'Member';
     let targetHouseholdId: string;
     let initialPromoUsed: string | null = null;
     const now = new Date().toISOString();
@@ -607,7 +705,7 @@ app.post('/api/auth/register', (req, res) => {
     if (action === 'create_household') {
       const cleanHouseName = (householdName && typeof householdName === 'string' ? householdName.trim() : '') || `${displayName}'s Family`;
 
-      targetHouseholdId = `fam_${Date.now()}`;
+      targetHouseholdId = `fam_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
       const code = getUniqueInviteCode();
 
       let initialStatus = 'unpaid';
@@ -616,6 +714,13 @@ app.post('/api/auth/register', (req, res) => {
 
       const promoInput = (req.body?.promoCode || '').trim().toUpperCase();
       if (promoInput) {
+        const promoRateKey = req.ip || 'ip';
+        if (!checkPromoRateLimit(promoRateKey)) {
+          return res.status(429).json({
+            error: 'Too many invalid code attempts. Please try again in 15 minutes.',
+          });
+        }
+
         const cleanPromo = promoInput.replace(/[\s\-_]/g, '');
         let promoRow = queryOne<any>(
           'SELECT * FROM promo_codes WHERE UPPER(code) = ? AND (isActive = 1 OR isActive = true)',
@@ -629,33 +734,27 @@ app.post('/api/auth/register', (req, res) => {
         }
 
         if (promoRow) {
-          const isSameClaimant =
-            (cleanEmail && promoRow.claimedByUserEmail && promoRow.claimedByUserEmail.toLowerCase() === cleanEmail) ||
-            (displayName && promoRow.claimedByUserName && promoRow.claimedByUserName.toLowerCase() === displayName.toLowerCase()) ||
-            (cleanEmail && promoRow.assignedTo && promoRow.assignedTo.toLowerCase() === cleanEmail) ||
-            (displayName && promoRow.assignedTo && promoRow.assignedTo.toLowerCase() === displayName.toLowerCase()) ||
-            (cleanHouseName && promoRow.assignedTo && promoRow.assignedTo.toLowerCase() === cleanHouseName.toLowerCase());
-
           const hasAvailableUses = !promoRow.maxUses || promoRow.timesUsed < promoRow.maxUses;
 
-          if (hasAvailableUses || isSameClaimant) {
+          if (hasAvailableUses) {
+            clearFailedPromoAttempts(promoRateKey);
             initialStatus = 'active';
             initialPlan = promoRow.durationMonths ? `promo_${promoRow.durationMonths}mo` : 'promo_lifetime';
             initialExpiresAt = promoRow.durationMonths
               ? new Date(Date.now() + promoRow.durationMonths * 30 * 24 * 60 * 60 * 1000).toISOString()
               : null;
             initialPromoUsed = promoRow.code;
-            if (hasAvailableUses && !isSameClaimant) {
-              try {
-                execute('UPDATE promo_codes SET timesUsed = timesUsed + 1 WHERE code = ?', [promoRow.code]);
-              } catch {}
-            }
+            try {
+              execute('UPDATE promo_codes SET timesUsed = timesUsed + 1 WHERE code = ?', [promoRow.code]);
+            } catch {}
           } else {
+            recordFailedPromoAttempt(promoRateKey);
             return res.status(400).json({
               error: 'This beta invite code has already reached its maximum redemptions.',
             });
           }
         } else {
+          recordFailedPromoAttempt(promoRateKey);
           return res.status(400).json({
             error: `Beta invite code "${promoInput}" is invalid or expired. Please check the code and try again.`,
           });
@@ -672,11 +771,20 @@ app.post('/api/auth/register', (req, res) => {
         return res.status(400).json({ error: 'Invite code is required to join a family.' });
       }
 
+      const inviteKey = req.ip || 'ip';
+      if (!checkInviteRateLimit(inviteKey)) {
+        return res.status(429).json({
+          error: 'Too many invalid invite code attempts. Please try again in 15 minutes.',
+        });
+      }
+
       const cleanCode = String(inviteCode).trim().toUpperCase();
       const foundHousehold = queryOne<{ id: string }>('SELECT id FROM households WHERE UPPER(inviteCode) = ?', [cleanCode]);
       if (!foundHousehold) {
+        recordFailedInviteAttempt(inviteKey);
         return res.status(404).json({ error: `No household found with invite code "${cleanCode}".` });
       }
+      clearFailedInviteAttempts(inviteKey);
       targetHouseholdId = foundHousehold.id;
 
       const promoInput = (req.body?.promoCode || '').trim().toUpperCase();
@@ -692,30 +800,38 @@ app.post('/api/auth/register', (req, res) => {
             [cleanPromo]
           );
         }
-        if (promoRow) {
-          const isSameClaimant =
-            (cleanEmail && promoRow.claimedByUserEmail && promoRow.claimedByUserEmail.toLowerCase() === cleanEmail) ||
-            (displayName && promoRow.claimedByUserName && promoRow.claimedByUserName.toLowerCase() === displayName.toLowerCase()) ||
-            (cleanEmail && promoRow.assignedTo && promoRow.assignedTo.toLowerCase() === cleanEmail) ||
-            (displayName && promoRow.assignedTo && promoRow.assignedTo.toLowerCase() === displayName.toLowerCase());
+        if (!promoRow) {
+          return res.status(400).json({
+            error: `Beta invite code "${promoInput}" is invalid or expired. Please check the code and try again.`,
+          });
+        }
 
-          const hasAvailableUses = !promoRow.maxUses || promoRow.timesUsed < promoRow.maxUses;
-          if (hasAvailableUses || isSameClaimant) {
-            const plan = promoRow.durationMonths ? `promo_${promoRow.durationMonths}mo` : 'promo_lifetime';
-            const expires = promoRow.durationMonths
-              ? new Date(Date.now() + promoRow.durationMonths * 30 * 24 * 60 * 60 * 1000).toISOString()
-              : null;
-            execute(
-              'UPDATE households SET subscriptionStatus = ?, subscriptionPlan = ?, subscriptionExpiresAt = ?, promoCodeUsed = ? WHERE id = ?',
-              ['active', plan, expires, promoRow.code, targetHouseholdId]
-            );
-            initialPromoUsed = promoRow.code;
-            if (hasAvailableUses && !isSameClaimant) {
-              try {
-                execute('UPDATE promo_codes SET timesUsed = timesUsed + 1 WHERE code = ?', [promoRow.code]);
-              } catch {}
-            }
+        const alreadyRedeemed = Boolean(
+          queryOne('SELECT id FROM promo_redemptions WHERE UPPER(promoCode) = ? AND householdId = ?', [
+            promoRow.code.toUpperCase(),
+            targetHouseholdId,
+          ])
+        );
+        const hasAvailableUses = !promoRow.maxUses || promoRow.timesUsed < promoRow.maxUses;
+        if (hasAvailableUses || alreadyRedeemed) {
+          const plan = promoRow.durationMonths ? `promo_${promoRow.durationMonths}mo` : 'promo_lifetime';
+          const expires = promoRow.durationMonths
+            ? new Date(Date.now() + promoRow.durationMonths * 30 * 24 * 60 * 60 * 1000).toISOString()
+            : null;
+          execute(
+            'UPDATE households SET subscriptionStatus = ?, subscriptionPlan = ?, subscriptionExpiresAt = ?, promoCodeUsed = ? WHERE id = ?',
+            ['active', plan, expires, promoRow.code, targetHouseholdId]
+          );
+          initialPromoUsed = promoRow.code;
+          if (!alreadyRedeemed) {
+            try {
+              execute('UPDATE promo_codes SET timesUsed = timesUsed + 1 WHERE code = ?', [promoRow.code]);
+            } catch {}
           }
+        } else {
+          return res.status(400).json({
+            error: 'This beta invite code has already reached its maximum redemptions.',
+          });
         }
       }
     } else {
@@ -750,10 +866,6 @@ app.post('/api/auth/register', (req, res) => {
       }
     }
 
-    let household = queryOne('SELECT * FROM households WHERE id = ?', [targetHouseholdId]);
-    if (!household) {
-      household = queryOne('SELECT * FROM households ORDER BY id ASC LIMIT 1');
-    }
     const user = {
       id: userId,
       name: displayName,
@@ -764,6 +876,7 @@ app.post('/api/auth/register', (req, res) => {
       role: safeRole,
       householdId: targetHouseholdId,
     };
+    const household = ensureUserHousehold(user);
 
     const token = createSessionToken(userId, targetHouseholdId);
 
@@ -787,14 +900,8 @@ app.get('/api/auth/me', (req, res) => {
       return res.status(401).json({ error: 'Not authenticated' });
     }
 
-    let household = user.householdId ? queryOne('SELECT * FROM households WHERE id = ?', [user.householdId]) : null;
-    if (!household) {
-      household = queryOne('SELECT * FROM households ORDER BY id ASC LIMIT 1');
-      if (household) {
-        execute('UPDATE users SET householdId = ? WHERE id = ?', [household.id, user.id]);
-      }
-    }
-    res.json({ user: formatUser(user), household: formatHousehold(household) });
+    const household = ensureUserHousehold(user);
+    res.json({ user: formatUser({ ...user, householdId: household.id }), household: formatHousehold(household) });
   } catch (err: any) {
     console.error('Error in /api/auth/me:', err);
     res.status(500).json({ error: err.message || 'Authentication check failed.' });
@@ -942,12 +1049,13 @@ app.post('/api/subscription/redeem', (req, res) => {
   if (!promo) {
     // Check if the user mistakenly typed their family invite code
     const isInviteCode = queryOne<any>(
-      'SELECT id, name FROM households WHERE UPPER(inviteCode) = ?',
+      'SELECT id FROM households WHERE UPPER(inviteCode) = ?',
       [rawCode]
     );
     if (isInviteCode) {
+      recordFailedPromoAttempt(clientKey);
       return res.status(400).json({
-        error: `"${rawCode}" is a family invite code for "${isInviteCode.name}", not a beta access pass. To join that household, tap Sign Out and select "Join Family".`,
+        error: 'That code is a family invite code rather than a beta access pass. To join an existing household, sign out and choose "Join Family".',
       });
     }
 
@@ -967,19 +1075,16 @@ app.post('/api/subscription/redeem', (req, res) => {
   const personEmail = primaryUser?.email || null;
   const houseName = targetHousehold?.name || 'Household';
 
-  if (promo.maxUses && promo.maxUses > 0 && promo.timesUsed >= promo.maxUses) {
-    const isSameClaimant =
-      (personEmail && promo.claimedByUserEmail && promo.claimedByUserEmail.toLowerCase() === personEmail.toLowerCase()) ||
-      (personName && promo.claimedByUserName && promo.claimedByUserName.toLowerCase() === personName.toLowerCase()) ||
-      (personEmail && promo.assignedTo && promo.assignedTo.toLowerCase() === personEmail.toLowerCase()) ||
-      (personName && promo.assignedTo && promo.assignedTo.toLowerCase() === personName.toLowerCase()) ||
-      (houseName && promo.assignedTo && promo.assignedTo.toLowerCase() === houseName.toLowerCase()) ||
-      Boolean(queryOne('SELECT id FROM promo_redemptions WHERE UPPER(promoCode) = ? AND (householdId = ? OR (userEmail IS NOT NULL AND userEmail = ?))', [promo.code.toUpperCase(), householdId, personEmail || '']));
+  const alreadyRedeemedByHousehold = Boolean(
+    queryOne('SELECT id FROM promo_redemptions WHERE UPPER(promoCode) = ? AND householdId = ?', [
+      promo.code.toUpperCase(),
+      householdId,
+    ])
+  );
 
-    if (!isSameClaimant) {
-      recordFailedPromoAttempt(clientKey);
-      return res.status(400).json({ error: 'This invite code has reached its maximum redemptions.' });
-    }
+  if (promo.maxUses && promo.maxUses > 0 && promo.timesUsed >= promo.maxUses && !alreadyRedeemedByHousehold) {
+    recordFailedPromoAttempt(clientKey);
+    return res.status(400).json({ error: 'This invite code has reached its maximum redemptions.' });
   }
 
   clearFailedPromoAttempts(clientKey);
@@ -997,16 +1102,18 @@ app.post('/api/subscription/redeem', (req, res) => {
 
   const nowIso = new Date().toISOString();
 
-  execute(
-    `UPDATE promo_codes 
-     SET timesUsed = timesUsed + 1,
-         claimedByUserName = COALESCE(claimedByUserName, ?),
-         claimedByUserEmail = COALESCE(claimedByUserEmail, ?),
-         claimedByHouseholdName = COALESCE(claimedByHouseholdName, ?),
-         claimedAt = COALESCE(claimedAt, ?)
-     WHERE code = ?`,
-    [personName, personEmail, houseName, nowIso, promo.code]
-  );
+  if (!alreadyRedeemedByHousehold) {
+    execute(
+      `UPDATE promo_codes 
+       SET timesUsed = timesUsed + 1,
+           claimedByUserName = COALESCE(claimedByUserName, ?),
+           claimedByUserEmail = COALESCE(claimedByUserEmail, ?),
+           claimedByHouseholdName = COALESCE(claimedByHouseholdName, ?),
+           claimedAt = COALESCE(claimedAt, ?)
+       WHERE code = ?`,
+      [personName, personEmail, houseName, nowIso, promo.code]
+    );
+  }
 
   execute(
     `INSERT OR IGNORE INTO promo_redemptions (id, promoCode, householdId, householdName, userId, userName, userEmail, redeemedAt)
@@ -1523,6 +1630,8 @@ app.post('/api/assistant', async (req, res) => {
       return res.status(400).json({ error: 'Please provide a message or image' });
     }
 
+    const actorId = sanitizeHouseholdMemberId(householdId, activeMemberId) || getAuthUser(req)?.id || null;
+
     const members = queryAll<{ id: string; name: string; role: string; color: string }>(
       'SELECT id, name, role, color FROM users WHERE householdId = ?',
       [householdId]
@@ -1652,7 +1761,7 @@ ${contextString}
             execute(
               `INSERT INTO grocery_items (id, name, category, aisleId, quantity, note, checked, householdId, addedById, createdAt)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-              [id, item.name, resolved.category, resolved.aisleId, item.quantity || '1', item.note || null, 0, householdId, activeMemberId || 'u1', now]
+              [id, item.name, resolved.category, resolved.aisleId, item.quantity || '1', item.note || null, 0, householdId, actorId, now]
             );
 
             createdItems.push({ id, name: item.name, category: resolved.category });
@@ -1675,7 +1784,7 @@ ${contextString}
             },
             {
               category: 'grocery_added',
-              actorUserId: activeMemberId || getAuthUser(req)?.id,
+              actorUserId: actorId || undefined,
             }
           );
         }
@@ -1709,9 +1818,9 @@ ${contextString}
             );
             saveDb();
 
-            const createdEv = queryOne('SELECT * FROM calendar_events WHERE id = ?', [id]);
+            const createdEv = queryOne('SELECT * FROM calendar_events WHERE id = ? AND householdId = ?', [id, householdId]);
             try {
-              await pushEventToGoogleCalendar({ ...createdEv, timezone }, activeMemberId || getAuthUser(req)?.id, timezone);
+              await pushEventToGoogleCalendar({ ...createdEv, timezone }, actorId || undefined, timezone);
             } catch (pushErr) {
               console.warn('Failed to push AI-scheduled event to Google Calendar:', pushErr);
             }
@@ -1734,7 +1843,7 @@ ${contextString}
             },
             {
               category: 'calendar_events',
-              actorUserId: activeMemberId || getAuthUser(req)?.id,
+              actorUserId: actorId || undefined,
             }
           );
         }
@@ -1801,7 +1910,7 @@ ${contextString}
               },
               {
                 category: 'calendar_events',
-                actorUserId: activeMemberId || getAuthUser(req)?.id,
+                actorUserId: actorId || undefined,
               }
             );
           }
@@ -1820,7 +1929,7 @@ ${contextString}
 
           const createdMeals: any[] = [];
           for (const m of mealsToAdd) {
-            const id = `m_${m.date}_${m.mealType}`;
+            const id = `m_${householdId}_${m.date}_${m.mealType}`;
             execute(
               `INSERT OR REPLACE INTO meal_plans (id, date, mealType, title, notes, householdId)
                VALUES (?, ?, ?, ?, ?, ?)`,
@@ -1845,7 +1954,7 @@ ${contextString}
                 execute(
                   `INSERT INTO grocery_items (id, name, category, quantity, checked, householdId, addedById, createdAt)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-                  [gId, ing, 'Produce', '1', 0, householdId, activeMemberId || 'u1', now]
+                  [gId, ing, 'Produce', '1', 0, householdId, actorId, now]
                 );
               }
               broadcastGroceryUpdate(householdId, 'assistant_added');
@@ -1867,7 +1976,7 @@ ${contextString}
             },
             {
               category: 'meal_plans',
-              actorUserId: activeMemberId || getAuthUser(req)?.id,
+              actorUserId: actorId || undefined,
             }
           );
         }
@@ -1897,7 +2006,7 @@ ${contextString}
               execute(
                 `INSERT INTO grocery_items (id, name, category, checked, listId, householdId, addedById, createdAt)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-                [gId, item, 'Packing', 0, listId, householdId, activeMemberId || 'u1', now]
+                [gId, item, 'Packing', 0, listId, householdId, actorId, now]
               );
             }
           }
@@ -2042,7 +2151,7 @@ ${contextString}
             },
             {
               category: 'recipes_added',
-              actorUserId: activeMemberId || getAuthUser(req)?.id,
+              actorUserId: actorId || undefined,
             }
           );
         }
@@ -2111,10 +2220,11 @@ app.get('/api/grocery', (req, res) => {
         if (matched && matched.aisleId) {
           it.aisleId = matched.aisleId;
           it.category = matched.category;
-          execute('UPDATE grocery_items SET aisleId = ?, category = ? WHERE id = ?', [
+          execute('UPDATE grocery_items SET aisleId = ?, category = ? WHERE id = ? AND householdId = ?', [
             matched.aisleId,
             matched.category,
             it.id,
+            householdId,
           ]);
         }
       } else if (deliAisle && /meat|seafood/i.test(it.category || '')) {
@@ -2122,10 +2232,11 @@ app.get('/api/grocery', (req, res) => {
         if (matched && matched.aisleId === deliAisle.id) {
           it.aisleId = matched.aisleId;
           it.category = matched.category;
-          execute('UPDATE grocery_items SET aisleId = ?, category = ? WHERE id = ?', [
+          execute('UPDATE grocery_items SET aisleId = ?, category = ? WHERE id = ? AND householdId = ?', [
             matched.aisleId,
             matched.category,
             it.id,
+            householdId,
           ]);
         }
       }
@@ -2177,6 +2288,7 @@ app.get('/api/grocery/events', (req, res) => {
     'Cache-Control': 'no-cache, no-transform',
     'Connection': 'keep-alive',
     'X-Accel-Buffering': 'no',
+    'Referrer-Policy': 'no-referrer',
   });
 
   if (typeof (res as any).flushHeaders === 'function') {
@@ -2283,13 +2395,15 @@ app.post('/api/grocery', (req, res) => {
       }
     }
 
+    const actor = getAuthUser(req);
+    const validAddedBy = sanitizeHouseholdMemberId(householdId, addedById) || actor?.id || null;
+
     execute(
       `INSERT INTO grocery_items (id, name, category, aisleId, storeId, store, quantity, unit, note, checked, listId, addedById, householdId, createdAt)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, name, finalCategory, finalAisleId, finalStoreId, finalStore, quantity || '1', unit || null, note || null, 0, listId || null, addedById || 'u1', householdId, now]
+      [id, name, finalCategory, finalAisleId, finalStoreId, finalStore, quantity || '1', unit || null, note || null, 0, listId || null, validAddedBy, householdId, now]
     );
 
-    const actor = getAuthUser(req);
     sendPushNotificationToHousehold(
       householdId,
       {
@@ -2299,7 +2413,7 @@ app.post('/api/grocery', (req, res) => {
       },
       {
         category: 'grocery_added',
-        actorUserId: addedById || actor?.id,
+        actorUserId: validAddedBy || undefined,
       }
     );
 
@@ -2327,17 +2441,17 @@ app.post('/api/grocery', (req, res) => {
 });
 
 app.patch('/api/grocery/batch', (req, res) => {
+  const householdId = getHouseholdId(req);
   const { items } = req.body;
   if (!Array.isArray(items)) return res.status(400).json({ error: 'items array is required' });
   for (const it of items) {
     if (!it.id) continue;
-    if (it.quantity !== undefined) execute('UPDATE grocery_items SET quantity = ? WHERE id = ?', [it.quantity, it.id]);
-    if (it.unit !== undefined) execute('UPDATE grocery_items SET unit = ? WHERE id = ?', [it.unit, it.id]);
+    if (it.quantity !== undefined) execute('UPDATE grocery_items SET quantity = ? WHERE id = ? AND householdId = ?', [it.quantity, it.id, householdId]);
+    if (it.unit !== undefined) execute('UPDATE grocery_items SET unit = ? WHERE id = ? AND householdId = ?', [it.unit, it.id, householdId]);
     const note = it.note !== undefined ? it.note : it.notes;
-    if (note !== undefined) execute('UPDATE grocery_items SET note = ? WHERE id = ?', [note, it.id]);
+    if (note !== undefined) execute('UPDATE grocery_items SET note = ? WHERE id = ? AND householdId = ?', [note, it.id, householdId]);
   }
   saveDb();
-  const householdId = getHouseholdId(req);
   broadcastGroceryUpdate(householdId, 'batch_update');
   return res.json({ success: true, count: items.length });
 });
@@ -2386,8 +2500,8 @@ app.post('/api/grocery/recipe-batch', (req, res) => {
         }
       }
       execute(
-        'UPDATE grocery_items SET quantity = ?, note = ? WHERE id = ?',
-        [newQty, newNote, item.id]
+        'UPDATE grocery_items SET quantity = ?, note = ? WHERE id = ? AND householdId = ?',
+        [newQty, newNote, item.id, householdId]
       );
     }
     saveDb();
@@ -2400,28 +2514,31 @@ app.post('/api/grocery/recipe-batch', (req, res) => {
 });
 
 app.patch('/api/grocery', (req, res) => {
+  const householdId = getHouseholdId(req);
   const { id, checked, name, quantity, unit, note, notes, aisleId, category, storeId, store } = req.body;
   if (!id) return res.status(400).json({ error: 'ID is required' });
 
+  const existing = queryOne<any>('SELECT id FROM grocery_items WHERE id = ? AND householdId = ?', [id, householdId]);
+  if (!existing) return res.status(404).json({ error: 'Grocery item not found' });
+
   if (checked !== undefined) {
-    execute('UPDATE grocery_items SET checked = ? WHERE id = ?', [checked ? 1 : 0, id]);
+    execute('UPDATE grocery_items SET checked = ? WHERE id = ? AND householdId = ?', [checked ? 1 : 0, id, householdId]);
   }
-  if (name !== undefined) execute('UPDATE grocery_items SET name = ? WHERE id = ?', [name.trim(), id]);
-  if (quantity !== undefined) execute('UPDATE grocery_items SET quantity = ? WHERE id = ?', [quantity, id]);
-  if (unit !== undefined) execute('UPDATE grocery_items SET unit = ? WHERE id = ?', [unit, id]);
+  if (name !== undefined) execute('UPDATE grocery_items SET name = ? WHERE id = ? AND householdId = ?', [name.trim(), id, householdId]);
+  if (quantity !== undefined) execute('UPDATE grocery_items SET quantity = ? WHERE id = ? AND householdId = ?', [quantity, id, householdId]);
+  if (unit !== undefined) execute('UPDATE grocery_items SET unit = ? WHERE id = ? AND householdId = ?', [unit, id, householdId]);
   const effectiveNote = note !== undefined ? note : notes;
-  if (effectiveNote !== undefined) execute('UPDATE grocery_items SET note = ? WHERE id = ?', [effectiveNote, id]);
-  if (category !== undefined) execute('UPDATE grocery_items SET category = ? WHERE id = ?', [category, id]);
-  if (aisleId !== undefined) execute('UPDATE grocery_items SET aisleId = ? WHERE id = ?', [aisleId, id]);
-  if (storeId !== undefined) execute('UPDATE grocery_items SET storeId = ? WHERE id = ?', [storeId || null, id]);
-  if (store !== undefined) execute('UPDATE grocery_items SET store = ? WHERE id = ?', [store || null, id]);
+  if (effectiveNote !== undefined) execute('UPDATE grocery_items SET note = ? WHERE id = ? AND householdId = ?', [effectiveNote, id, householdId]);
+  if (category !== undefined) execute('UPDATE grocery_items SET category = ? WHERE id = ? AND householdId = ?', [category, id, householdId]);
+  if (aisleId !== undefined) execute('UPDATE grocery_items SET aisleId = ? WHERE id = ? AND householdId = ?', [aisleId, id, householdId]);
+  if (storeId !== undefined) execute('UPDATE grocery_items SET storeId = ? WHERE id = ? AND householdId = ?', [storeId || null, id, householdId]);
+  if (store !== undefined) execute('UPDATE grocery_items SET store = ? WHERE id = ? AND householdId = ?', [store || null, id, householdId]);
   saveDb();
 
-  const updated = queryOne<any>('SELECT * FROM grocery_items WHERE id = ?', [id]);
+  const updated = queryOne<any>('SELECT * FROM grocery_items WHERE id = ? AND householdId = ?', [id, householdId]);
 
   // If item's store or aisle/category was updated, update household preference (ONLY for grocery list items)
   if ((aisleId !== undefined || category !== undefined || storeId !== undefined || store !== undefined) && updated && (!updated.listId || updated.listId === 'grocery')) {
-    const householdId = getHouseholdId(req);
     if (aisleId === null || aisleId === '' || category === 'Other' || category === 'Uncategorized') {
       deleteCategoryPreference(householdId, updated.name);
     } else if (updated.aisleId) {
@@ -2434,7 +2551,6 @@ app.patch('/api/grocery', (req, res) => {
   }
 
   if (checked === true && updated) {
-    const householdId = getHouseholdId(req);
     const actor = getAuthUser(req);
     sendPushNotificationToHousehold(
       householdId,
@@ -2450,7 +2566,6 @@ app.patch('/api/grocery', (req, res) => {
     );
   }
 
-  const householdId = getHouseholdId(req);
   broadcastGroceryUpdate(householdId, 'item_updated', { id, checked });
 
   res.json(updated ? { ...updated, checked: Boolean(updated.checked) } : {});
@@ -2487,7 +2602,7 @@ app.delete('/api/grocery', (req, res) => {
   }
 
   if (id) {
-    execute('DELETE FROM grocery_items WHERE id = ?', [id]);
+    execute('DELETE FROM grocery_items WHERE id = ? AND householdId = ?', [id, householdId]);
     broadcastGroceryUpdate(householdId, 'item_deleted', { id });
     return res.json({ success: true });
   }
@@ -2676,7 +2791,7 @@ app.put('/api/grocery/aisles', (req, res) => {
   const { aisleOrders } = req.body;
   if (Array.isArray(aisleOrders)) {
     for (const item of aisleOrders) {
-      execute('UPDATE aisles SET orderIndex = ? WHERE id = ?', [item.orderIndex, item.id]);
+      execute('UPDATE aisles SET orderIndex = ? WHERE id = ? AND householdId = ?', [item.orderIndex, item.id, householdId]);
     }
   }
   saveDb();
@@ -2913,9 +3028,10 @@ app.post('/api/recipes/import-images', async (req, res) => {
 });
 
 app.delete('/api/recipes', (req, res) => {
+  const householdId = getHouseholdId(req);
   const id = req.query.id as string;
   if (id) {
-    execute('DELETE FROM recipes WHERE id = ?', [id]);
+    execute('DELETE FROM recipes WHERE id = ? AND householdId = ?', [id, householdId]);
     saveDb();
   }
   res.json({ success: true });
@@ -2930,25 +3046,25 @@ app.patch('/api/recipes', (req, res) => {
     const existing = queryOne('SELECT * FROM recipes WHERE id = ? AND householdId = ?', [id, householdId]);
     if (!existing) return res.status(404).json({ error: 'Recipe not found' });
 
-    if (title !== undefined) execute('UPDATE recipes SET title = ? WHERE id = ?', [title.trim(), id]);
-    if (description !== undefined) execute('UPDATE recipes SET description = ? WHERE id = ?', [description?.trim() || null, id]);
-    if (prepTime !== undefined) execute('UPDATE recipes SET prepTime = ? WHERE id = ?', [prepTime ? String(prepTime) : null, id]);
-    if (cookTime !== undefined) execute('UPDATE recipes SET cookTime = ? WHERE id = ?', [cookTime ? String(cookTime) : null, id]);
-    if (servings !== undefined) execute('UPDATE recipes SET servings = ? WHERE id = ?', [servings ? String(servings) : null, id]);
-    if (sourceUrl !== undefined) execute('UPDATE recipes SET sourceUrl = ? WHERE id = ?', [sourceUrl || null, id]);
-    if (imageUrl !== undefined) execute('UPDATE recipes SET imageUrl = ? WHERE id = ?', [imageUrl || null, id]);
-    if (ingredients !== undefined) execute('UPDATE recipes SET ingredients = ? WHERE id = ?', [typeof ingredients === 'string' ? ingredients : JSON.stringify(ingredients), id]);
-    if (instructions !== undefined) execute('UPDATE recipes SET instructions = ? WHERE id = ?', [typeof instructions === 'string' ? instructions : JSON.stringify(instructions), id]);
+    if (title !== undefined) execute('UPDATE recipes SET title = ? WHERE id = ? AND householdId = ?', [title.trim(), id, householdId]);
+    if (description !== undefined) execute('UPDATE recipes SET description = ? WHERE id = ? AND householdId = ?', [description?.trim() || null, id, householdId]);
+    if (prepTime !== undefined) execute('UPDATE recipes SET prepTime = ? WHERE id = ? AND householdId = ?', [prepTime ? String(prepTime) : null, id, householdId]);
+    if (cookTime !== undefined) execute('UPDATE recipes SET cookTime = ? WHERE id = ? AND householdId = ?', [cookTime ? String(cookTime) : null, id, householdId]);
+    if (servings !== undefined) execute('UPDATE recipes SET servings = ? WHERE id = ? AND householdId = ?', [servings ? String(servings) : null, id, householdId]);
+    if (sourceUrl !== undefined) execute('UPDATE recipes SET sourceUrl = ? WHERE id = ? AND householdId = ?', [sourceUrl || null, id, householdId]);
+    if (imageUrl !== undefined) execute('UPDATE recipes SET imageUrl = ? WHERE id = ? AND householdId = ?', [imageUrl || null, id, householdId]);
+    if (ingredients !== undefined) execute('UPDATE recipes SET ingredients = ? WHERE id = ? AND householdId = ?', [typeof ingredients === 'string' ? ingredients : JSON.stringify(ingredients), id, householdId]);
+    if (instructions !== undefined) execute('UPDATE recipes SET instructions = ? WHERE id = ? AND householdId = ?', [typeof instructions === 'string' ? instructions : JSON.stringify(instructions), id, householdId]);
     if (tags !== undefined) {
       const tagStr = Array.isArray(tags) ? tags.join(', ') : tags;
-      execute('UPDATE recipes SET tags = ? WHERE id = ?', [tagStr, id]);
+      execute('UPDATE recipes SET tags = ? WHERE id = ? AND householdId = ?', [tagStr, id, householdId]);
     }
     if (category !== undefined) {
-      execute('UPDATE recipes SET category = ? WHERE id = ?', [category ? String(category).trim() : null, id]);
+      execute('UPDATE recipes SET category = ? WHERE id = ? AND householdId = ?', [category ? String(category).trim() : null, id, householdId]);
     }
     saveDb();
 
-    const updated = queryOne('SELECT * FROM recipes WHERE id = ?', [id]);
+    const updated = queryOne('SELECT * FROM recipes WHERE id = ? AND householdId = ?', [id, householdId]);
     res.json(updated);
   } catch (err: any) {
     console.error('Update recipe error:', err);
@@ -3053,7 +3169,9 @@ app.get('/api/meal-planner', (req, res) => {
 
 app.post('/api/meal-planner', (req, res) => {
   const householdId = getHouseholdId(req);
+  const actor = getAuthUser(req);
   const { action, date, mealType, title, notes, recipeId, ingredients, addedById } = req.body;
+  const validAddedBy = sanitizeHouseholdMemberId(householdId, addedById) || actor?.id || null;
 
   // Export ingredients to grocery
   if (action === 'export_ingredients' && Array.isArray(ingredients)) {
@@ -3071,7 +3189,7 @@ app.post('/api/meal-planner', (req, res) => {
       execute(
         `INSERT INTO grocery_items (id, name, category, aisleId, quantity, checked, householdId, addedById, createdAt)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [gId, name, resolved.category, resolved.aisleId, '1', 0, householdId, addedById || 'u1', now]
+        [gId, name, resolved.category, resolved.aisleId, '1', 0, householdId, validAddedBy, now]
       );
     }
     return res.json({ success: true });
@@ -3081,14 +3199,13 @@ app.post('/api/meal-planner', (req, res) => {
     return res.status(400).json({ error: 'Date, mealType, and title are required' });
   }
 
-  const id = `m_${date}_${mealType}`;
+  const id = `m_${householdId}_${date}_${mealType}`;
   execute(
     `INSERT OR REPLACE INTO meal_plans (id, date, mealType, title, notes, recipeId, householdId)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
     [id, date, mealType, title, notes || null, recipeId || null, householdId]
   );
 
-  const actor = getAuthUser(req);
   sendPushNotificationToHousehold(
     householdId,
     {
@@ -3102,13 +3219,14 @@ app.post('/api/meal-planner', (req, res) => {
     }
   );
 
-  const saved = queryOne('SELECT * FROM meal_plans WHERE id = ?', [id]);
+  const saved = queryOne('SELECT * FROM meal_plans WHERE id = ? AND householdId = ?', [id, householdId]);
   res.json(saved);
 });
 
 app.delete('/api/meal-planner', (req, res) => {
+  const householdId = getHouseholdId(req);
   const id = req.query.id as string;
-  if (id) execute('DELETE FROM meal_plans WHERE id = ?', [id]);
+  if (id) execute('DELETE FROM meal_plans WHERE id = ? AND householdId = ?', [id, householdId]);
   res.json({ success: true });
 });
 
@@ -3141,11 +3259,11 @@ app.post('/api/meals/week', (req, res) => {
     if (existing) {
       if (scheduledDate !== undefined || calendarEventId !== undefined) {
         execute(
-          'UPDATE weekly_meals SET scheduledDate = ?, calendarEventId = ? WHERE id = ?',
-          [scheduledDate || null, calendarEventId || null, existing.id]
+          'UPDATE weekly_meals SET scheduledDate = ?, calendarEventId = ? WHERE id = ? AND householdId = ?',
+          [scheduledDate || null, calendarEventId || null, existing.id, householdId]
         );
       }
-      const current = queryOne('SELECT * FROM weekly_meals WHERE id = ?', [existing.id]);
+      const current = queryOne('SELECT * FROM weekly_meals WHERE id = ? AND householdId = ?', [existing.id, householdId]);
       return res.json(current ? { ...current, isMade: Boolean(current.isMade) } : { id: existing.id, title });
     }
   }
@@ -3234,7 +3352,7 @@ async function removeMealCalendarEvents(
       } catch (gcalErr) {
         console.warn('Failed to delete meal event from Google Calendar:', gcalErr);
       }
-      execute('DELETE FROM calendar_events WHERE id = ?', [ev.id]);
+      execute('DELETE FROM calendar_events WHERE id = ? AND householdId = ?', [ev.id, householdId]);
     }
 
     if (eventsToDelete.length > 0) {
@@ -3250,34 +3368,36 @@ app.patch('/api/meals/week', async (req, res) => {
   const householdId = getHouseholdId(req);
   if (!id) return res.status(400).json({ error: 'ID is required' });
 
-  const existing = queryOne<any>('SELECT * FROM weekly_meals WHERE id = ?', [id]);
+  const existing = queryOne<any>('SELECT * FROM weekly_meals WHERE id = ? AND householdId = ?', [id, householdId]);
+  if (!existing) return res.status(404).json({ error: 'Weekly meal not found' });
 
   if (isMade !== undefined) {
-    execute('UPDATE weekly_meals SET isMade = ?, madeDate = ? WHERE id = ?', [
+    execute('UPDATE weekly_meals SET isMade = ?, madeDate = ? WHERE id = ? AND householdId = ?', [
       isMade ? 1 : 0,
       isMade ? (madeDate || new Date().toISOString().split('T')[0]) : null,
       id,
+      householdId,
     ]);
   }
-  if (title !== undefined) execute('UPDATE weekly_meals SET title = ? WHERE id = ?', [title, id]);
-  if (notes !== undefined) execute('UPDATE weekly_meals SET notes = ? WHERE id = ?', [notes, id]);
+  if (title !== undefined) execute('UPDATE weekly_meals SET title = ? WHERE id = ? AND householdId = ?', [title, id, householdId]);
+  if (notes !== undefined) execute('UPDATE weekly_meals SET notes = ? WHERE id = ? AND householdId = ?', [notes, id, householdId]);
   if (calendarEventId !== undefined) {
-    execute('UPDATE weekly_meals SET calendarEventId = ? WHERE id = ?', [calendarEventId || null, id]);
+    execute('UPDATE weekly_meals SET calendarEventId = ? WHERE id = ? AND householdId = ?', [calendarEventId || null, id, householdId]);
   }
   if (scheduledDate !== undefined) {
-    execute('UPDATE weekly_meals SET scheduledDate = ? WHERE id = ?', [scheduledDate || null, id]);
+    execute('UPDATE weekly_meals SET scheduledDate = ? WHERE id = ? AND householdId = ?', [scheduledDate || null, id, householdId]);
     if (!scheduledDate && calendarEventId === undefined) {
-      execute('UPDATE weekly_meals SET calendarEventId = NULL WHERE id = ?', [id]);
+      execute('UPDATE weekly_meals SET calendarEventId = NULL WHERE id = ? AND householdId = ?', [id, householdId]);
     }
 
     // If scheduledDate was cleared (unscheduled) or changed to a different date:
-    if (existing && existing.scheduledDate && (!scheduledDate || scheduledDate !== existing.scheduledDate)) {
+    if (existing.scheduledDate && (!scheduledDate || scheduledDate !== existing.scheduledDate)) {
       await removeMealCalendarEvents(householdId, existing.id, existing.title, existing.scheduledDate, existing.calendarEventId);
     }
   }
 
   saveDb();
-  const updated = queryOne('SELECT * FROM weekly_meals WHERE id = ?', [id]);
+  const updated = queryOne('SELECT * FROM weekly_meals WHERE id = ? AND householdId = ?', [id, householdId]);
   res.json(updated ? { ...updated, isMade: Boolean(updated.isMade) } : {});
 });
 
@@ -3285,11 +3405,11 @@ app.delete('/api/meals/week', async (req, res) => {
   const householdId = getHouseholdId(req);
   const id = req.query.id as string;
   if (id) {
-    const existing = queryOne<any>('SELECT * FROM weekly_meals WHERE id = ?', [id]);
+    const existing = queryOne<any>('SELECT * FROM weekly_meals WHERE id = ? AND householdId = ?', [id, householdId]);
     if (existing && existing.scheduledDate) {
       await removeMealCalendarEvents(householdId, existing.id, existing.title, existing.scheduledDate, existing.calendarEventId);
     }
-    execute('DELETE FROM weekly_meals WHERE id = ?', [id]);
+    execute('DELETE FROM weekly_meals WHERE id = ? AND householdId = ?', [id, householdId]);
     saveDb();
   }
   res.json({ success: true });
@@ -3315,16 +3435,17 @@ app.post('/api/meals/log', (req, res) => {
   const id = `ml_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const now = new Date().toISOString();
   const logDate = date || now.split('T')[0];
+  const validCookedByUserId = cookedByUserId ? sanitizeHouseholdMemberId(householdId, cookedByUserId) : null;
 
   execute(
     `INSERT INTO meal_logs (id, title, recipeId, date, notes, cookedByUserId, householdId, createdAt)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    [id, title, recipeId || null, logDate, notes || null, cookedByUserId || null, householdId, now]
+    [id, title, recipeId || null, logDate, notes || null, validCookedByUserId, householdId, now]
   );
 
   // If linked to a weekly meal, remove that meal from the weekly meals list
   if (weeklyMealId) {
-    execute('DELETE FROM weekly_meals WHERE id = ?', [weeklyMealId]);
+    execute('DELETE FROM weekly_meals WHERE id = ? AND householdId = ?', [weeklyMealId, householdId]);
   } else if (recipeId) {
     execute('DELETE FROM weekly_meals WHERE householdId = ? AND recipeId = ?', [
       householdId,
@@ -3337,7 +3458,7 @@ app.post('/api/meals/log', (req, res) => {
     ]);
   }
 
-  const saved = queryOne('SELECT * FROM meal_logs WHERE id = ?', [id]);
+  const saved = queryOne('SELECT * FROM meal_logs WHERE id = ? AND householdId = ?', [id, householdId]);
   res.json(saved);
 });
 
@@ -3346,26 +3467,27 @@ app.patch('/api/meals/log', (req, res) => {
   const { id, title, recipeId, date, notes, cookedByUserId } = req.body;
   if (!id) return res.status(400).json({ error: 'ID is required' });
 
-  let existing = queryOne('SELECT * FROM meal_logs WHERE id = ? AND householdId = ?', [id, householdId]);
-  if (!existing) {
-    existing = queryOne('SELECT * FROM meal_logs WHERE id = ?', [id]);
-  }
+  const existing = queryOne('SELECT * FROM meal_logs WHERE id = ? AND householdId = ?', [id, householdId]);
   if (!existing) return res.status(404).json({ error: 'Meal log not found' });
 
-  if (title !== undefined) execute('UPDATE meal_logs SET title = ? WHERE id = ?', [title.trim(), id]);
-  if (recipeId !== undefined) execute('UPDATE meal_logs SET recipeId = ? WHERE id = ?', [recipeId || null, id]);
-  if (date !== undefined) execute('UPDATE meal_logs SET date = ? WHERE id = ?', [date, id]);
-  if (notes !== undefined) execute('UPDATE meal_logs SET notes = ? WHERE id = ?', [notes ? notes.trim() : null, id]);
-  if (cookedByUserId !== undefined) execute('UPDATE meal_logs SET cookedByUserId = ? WHERE id = ?', [cookedByUserId || null, id]);
+  if (title !== undefined) execute('UPDATE meal_logs SET title = ? WHERE id = ? AND householdId = ?', [title.trim(), id, householdId]);
+  if (recipeId !== undefined) execute('UPDATE meal_logs SET recipeId = ? WHERE id = ? AND householdId = ?', [recipeId || null, id, householdId]);
+  if (date !== undefined) execute('UPDATE meal_logs SET date = ? WHERE id = ? AND householdId = ?', [date, id, householdId]);
+  if (notes !== undefined) execute('UPDATE meal_logs SET notes = ? WHERE id = ? AND householdId = ?', [notes ? notes.trim() : null, id, householdId]);
+  if (cookedByUserId !== undefined) {
+    const validCookedByUserId = cookedByUserId ? sanitizeHouseholdMemberId(householdId, cookedByUserId) : null;
+    execute('UPDATE meal_logs SET cookedByUserId = ? WHERE id = ? AND householdId = ?', [validCookedByUserId, id, householdId]);
+  }
 
   saveDb();
-  const updated = queryOne('SELECT * FROM meal_logs WHERE id = ?', [id]);
+  const updated = queryOne('SELECT * FROM meal_logs WHERE id = ? AND householdId = ?', [id, householdId]);
   res.json(updated);
 });
 
 app.delete('/api/meals/log', (req, res) => {
+  const householdId = getHouseholdId(req);
   const id = req.query.id as string;
-  if (id) execute('DELETE FROM meal_logs WHERE id = ?', [id]);
+  if (id) execute('DELETE FROM meal_logs WHERE id = ? AND householdId = ?', [id, householdId]);
   res.json({ success: true });
 });
 
@@ -3859,21 +3981,21 @@ app.patch('/api/inventory/:id', (req, res) => {
 
   const now = new Date().toISOString();
 
-  if (name !== undefined) execute('UPDATE inventory_items SET name = ? WHERE id = ?', [name.trim(), id]);
-  if (category !== undefined) execute('UPDATE inventory_items SET category = ? WHERE id = ?', [category, id]);
-  if (location !== undefined) execute('UPDATE inventory_items SET location = ? WHERE id = ?', [location, id]);
-  if (quantity !== undefined) execute('UPDATE inventory_items SET quantity = ? WHERE id = ?', [quantity ? String(quantity).trim() : null, id]);
-  if (unit !== undefined) execute('UPDATE inventory_items SET unit = ? WHERE id = ?', [unit ? String(unit).trim() : null, id]);
-  if (imageUrl !== undefined) execute('UPDATE inventory_items SET imageUrl = ? WHERE id = ?', [imageUrl || null, id]);
-  if (isStock !== undefined) execute('UPDATE inventory_items SET isStock = ? WHERE id = ?', [isStock ? 1 : 0, id]);
-  if (restockCadenceDays !== undefined) execute('UPDATE inventory_items SET restockCadenceDays = ? WHERE id = ?', [restockCadenceDays ? parseInt(String(restockCadenceDays), 10) : null, id]);
-  if (expiresAt !== undefined) execute('UPDATE inventory_items SET expiresAt = ? WHERE id = ?', [expiresAt, id]);
-  if (lastRestockedAt !== undefined) execute('UPDATE inventory_items SET lastRestockedAt = ? WHERE id = ?', [lastRestockedAt, id]);
+  if (name !== undefined) execute('UPDATE inventory_items SET name = ? WHERE id = ? AND householdId = ?', [name.trim(), id, householdId]);
+  if (category !== undefined) execute('UPDATE inventory_items SET category = ? WHERE id = ? AND householdId = ?', [category, id, householdId]);
+  if (location !== undefined) execute('UPDATE inventory_items SET location = ? WHERE id = ? AND householdId = ?', [location, id, householdId]);
+  if (quantity !== undefined) execute('UPDATE inventory_items SET quantity = ? WHERE id = ? AND householdId = ?', [quantity ? String(quantity).trim() : null, id, householdId]);
+  if (unit !== undefined) execute('UPDATE inventory_items SET unit = ? WHERE id = ? AND householdId = ?', [unit ? String(unit).trim() : null, id, householdId]);
+  if (imageUrl !== undefined) execute('UPDATE inventory_items SET imageUrl = ? WHERE id = ? AND householdId = ?', [imageUrl || null, id, householdId]);
+  if (isStock !== undefined) execute('UPDATE inventory_items SET isStock = ? WHERE id = ? AND householdId = ?', [isStock ? 1 : 0, id, householdId]);
+  if (restockCadenceDays !== undefined) execute('UPDATE inventory_items SET restockCadenceDays = ? WHERE id = ? AND householdId = ?', [restockCadenceDays ? parseInt(String(restockCadenceDays), 10) : null, id, householdId]);
+  if (expiresAt !== undefined) execute('UPDATE inventory_items SET expiresAt = ? WHERE id = ? AND householdId = ?', [expiresAt, id, householdId]);
+  if (lastRestockedAt !== undefined) execute('UPDATE inventory_items SET lastRestockedAt = ? WHERE id = ? AND householdId = ?', [lastRestockedAt, id, householdId]);
 
-  execute('UPDATE inventory_items SET updatedAt = ? WHERE id = ?', [now, id]);
+  execute('UPDATE inventory_items SET updatedAt = ? WHERE id = ? AND householdId = ?', [now, id, householdId]);
   saveDb();
 
-  const updated = queryOne<any>('SELECT * FROM inventory_items WHERE id = ?', [id]);
+  const updated = queryOne<any>('SELECT * FROM inventory_items WHERE id = ? AND householdId = ?', [id, householdId]);
   res.json({
     ...updated,
     isStock: Boolean(updated.isStock),
@@ -3950,7 +4072,7 @@ app.post('/api/inventory/:id/restock-to-grocery', (req, res) => {
   );
 
   // Update item's lastRestockedAt to now
-  execute('UPDATE inventory_items SET lastRestockedAt = ?, updatedAt = ? WHERE id = ?', [now, now, id]);
+  execute('UPDATE inventory_items SET lastRestockedAt = ?, updatedAt = ? WHERE id = ? AND householdId = ?', [now, now, id, householdId]);
   saveDb();
 
   res.json({ success: true, groceryItemId: groceryId });
@@ -4026,13 +4148,14 @@ app.post('/api/calendar', async (req, res) => {
 
   if (!title || !finalDate) return res.status(400).json({ error: 'Title and Date are required' });
 
-  const id = `ev_${Date.now()}`;
+  const id = `ev_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const now = new Date().toISOString();
+  const validAssignedMemberId = sanitizeHouseholdMemberId(householdId, assignedMemberId);
 
   execute(
     `INSERT INTO calendar_events (id, title, description, date, startTime, endTime, category, location, assignedMemberId, householdId, createdAt, updatedAt)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [id, title, description || null, finalDate, finalStart || null, finalEnd || null, category || 'Family', location || null, assignedMemberId || null, householdId, now, now]
+    [id, title, description || null, finalDate, finalStart || null, finalEnd || null, category || 'Family', location || null, validAssignedMemberId, householdId, now, now]
   );
   saveDb();
 
@@ -4050,13 +4173,13 @@ app.post('/api/calendar', async (req, res) => {
     }
   );
 
-  const created = queryOne('SELECT * FROM calendar_events WHERE id = ?', [id]);
+  const created = queryOne('SELECT * FROM calendar_events WHERE id = ? AND householdId = ?', [id, householdId]);
 
   // Immediately push event to Google Calendar if connected
   try {
     const pushed = await pushEventToGoogleCalendar({ ...created, timezone, isAllDay }, actor?.id, timezone);
     if (pushed) {
-      const refreshed = queryOne('SELECT * FROM calendar_events WHERE id = ?', [id]);
+      const refreshed = queryOne('SELECT * FROM calendar_events WHERE id = ? AND householdId = ?', [id, householdId]);
       return res.json(refreshed || created);
     }
   } catch (pushErr) {
@@ -4107,8 +4230,9 @@ app.post('/api/calendar/batch', async (req, res) => {
 
       const finalStart = cleanTimeStr(ev.startTime);
       const finalEnd = cleanTimeStr(ev.endTime);
-      const id = `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const id = `ev_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
       const isAllDay = Boolean(ev.isAllDay) || !finalStart;
+      const validAssignedMemberId = sanitizeHouseholdMemberId(householdId, ev.assignedMemberId);
 
       execute(
         `INSERT INTO calendar_events (id, title, description, date, startTime, endTime, category, location, assignedMemberId, householdId, createdAt, updatedAt)
@@ -4122,14 +4246,14 @@ app.post('/api/calendar/batch', async (req, res) => {
           isAllDay ? null : (finalEnd || null),
           ev.category || 'Family',
           ev.location || null,
-          ev.assignedMemberId || null,
+          validAssignedMemberId,
           householdId,
           now,
           now,
         ]
       );
 
-      const created = queryOne('SELECT * FROM calendar_events WHERE id = ?', [id]);
+      const created = queryOne('SELECT * FROM calendar_events WHERE id = ? AND householdId = ?', [id, householdId]);
       if (created) {
         createdEvents.push(created);
         try {
@@ -4170,10 +4294,7 @@ app.patch('/api/calendar', async (req, res) => {
     const { id, title, description, date, startTime, endTime, category, location, assignedMemberId, timezone, isAllDay } = req.body;
     if (!id) return res.status(400).json({ error: 'Event id is required' });
 
-    let existing = queryOne<any>('SELECT * FROM calendar_events WHERE id = ? AND householdId = ?', [id, householdId]);
-    if (!existing) {
-      existing = queryOne<any>('SELECT * FROM calendar_events WHERE id = ?', [id]);
-    }
+    const existing = queryOne<any>('SELECT * FROM calendar_events WHERE id = ? AND householdId = ?', [id, householdId]);
     if (!existing) return res.status(404).json({ error: 'Event not found' });
 
     const newTitle = title !== undefined ? title : existing.title;
@@ -4183,7 +4304,10 @@ app.patch('/api/calendar', async (req, res) => {
     const newEnd = endTime !== undefined ? cleanTimeStr(endTime) : existing.endTime;
     const newCategory = category !== undefined ? category : existing.category;
     const newLocation = location !== undefined ? location : existing.location;
-    const newMember = assignedMemberId !== undefined ? assignedMemberId : existing.assignedMemberId;
+    const newMember =
+      assignedMemberId !== undefined
+        ? (assignedMemberId ? sanitizeHouseholdMemberId(householdId, assignedMemberId) : null)
+        : existing.assignedMemberId;
     const nowIso = new Date().toISOString();
 
     execute(
@@ -4197,7 +4321,7 @@ app.patch('/api/calendar', async (req, res) => {
            location = ?,
            assignedMemberId = ?,
            updatedAt = ?
-       WHERE id = ?`,
+       WHERE id = ? AND householdId = ?`,
       [
         newTitle ?? null,
         newDesc ?? null,
@@ -4209,11 +4333,12 @@ app.patch('/api/calendar', async (req, res) => {
         newMember ?? null,
         nowIso,
         id,
+        householdId,
       ]
     );
     saveDb();
 
-    const updated = queryOne('SELECT * FROM calendar_events WHERE id = ?', [id]);
+    const updated = queryOne('SELECT * FROM calendar_events WHERE id = ? AND householdId = ?', [id, householdId]);
 
     // Immediately update in Google Calendar if connected
     try {
@@ -4227,7 +4352,7 @@ app.patch('/api/calendar', async (req, res) => {
       console.warn('Failed to immediately update event in Google Calendar:', pushErr);
     }
 
-    const finalEvent = queryOne('SELECT * FROM calendar_events WHERE id = ?', [id]);
+    const finalEvent = queryOne('SELECT * FROM calendar_events WHERE id = ? AND householdId = ?', [id, householdId]);
     res.json(finalEvent || updated);
   } catch (err: any) {
     console.error('Failed to update calendar event:', err);
@@ -4238,29 +4363,33 @@ app.patch('/api/calendar', async (req, res) => {
 app.delete('/api/calendar', async (req, res) => {
   const householdId = getHouseholdId(req);
   const id = req.query.id as string;
-  if (id) {
-    const ev = queryOne<any>('SELECT * FROM calendar_events WHERE id = ? AND householdId = ?', [id, householdId]);
-    try {
-      await deleteEventFromGoogleCalendar(id, householdId);
-    } catch (gcalErr) {
-      console.warn('Failed to delete event from Google Calendar:', gcalErr);
-    }
-    execute('DELETE FROM calendar_events WHERE id = ?', [id]);
-
-    // If this calendar event was linked to a weekly meal, clear its scheduledDate and calendarEventId
-    if (ev) {
-      const cleanTitle = ev.title.replace(/^[🍽️🍳🥘🥗🍲🍝🍕🍔🥪\s]+/, '').trim();
-      execute(
-        `UPDATE weekly_meals 
-         SET scheduledDate = NULL, calendarEventId = NULL 
-         WHERE householdId = ? 
-           AND (calendarEventId = ? OR (scheduledDate = ? AND (title = ? OR title = ? OR LOWER(title) = LOWER(?))))`,
-        [householdId, id, ev.date, ev.title, cleanTitle, cleanTitle]
-      );
-    }
-
-    saveDb();
+  if (!id) {
+    return res.status(400).json({ error: 'Event id is required' });
   }
+
+  const ev = queryOne<any>('SELECT * FROM calendar_events WHERE id = ? AND householdId = ?', [id, householdId]);
+  if (!ev) {
+    return res.status(404).json({ error: 'Event not found' });
+  }
+
+  try {
+    await deleteEventFromGoogleCalendar(id, householdId);
+  } catch (gcalErr) {
+    console.warn('Failed to delete event from Google Calendar:', gcalErr);
+  }
+  execute('DELETE FROM calendar_events WHERE id = ? AND householdId = ?', [id, householdId]);
+
+  // If this calendar event was linked to a weekly meal, clear its scheduledDate and calendarEventId
+  const cleanTitle = (ev.title || '').replace(/^[🍽️🍳🥘🥗🍲🍝🍕🍔🥪\s]+/, '').trim();
+  execute(
+    `UPDATE weekly_meals 
+     SET scheduledDate = NULL, calendarEventId = NULL 
+     WHERE householdId = ? 
+       AND (calendarEventId = ? OR (scheduledDate = ? AND (title = ? OR title = ? OR LOWER(title) = LOWER(?))))`,
+    [householdId, id, ev.date, ev.title, cleanTitle, cleanTitle]
+  );
+
+  saveDb();
   res.json({ success: true });
 });
 
@@ -4306,7 +4435,6 @@ const googleCallbackHandler: express.RequestHandler = async (req, res) => {
     receivedAt: new Date().toISOString(),
     path: req.path,
     hasCode: Boolean(code),
-    codePreview: code ? `${code.slice(0, 8)}...` : null,
     hasState: Boolean(state),
     rawError: error || null,
   };
@@ -4432,16 +4560,27 @@ app.get('/api/auth/google/calendars', async (req, res) => {
 
 app.put('/api/auth/google/calendars', async (req, res) => {
   try {
-    const householdId = getHouseholdId(req);
+    const authUser = getAuthUser(req)!;
+    const householdId = authUser.householdId;
     const { userId, calendarIds, calendarSelections, memberMap } = req.body;
-    if (!userId) {
+    if (!userId || typeof userId !== 'string') {
       return res.status(400).json({ error: 'userId is required' });
+    }
+    const targetUser = queryOne<{ id: string; householdId: string }>('SELECT id, householdId FROM users WHERE id = ?', [userId.trim()]);
+    if (!targetUser || targetUser.householdId !== householdId) {
+      return res.status(403).json({ error: 'Forbidden: user does not belong to your household' });
+    }
+    if (targetUser.id !== authUser.id) {
+      const callerRole = (authUser.role || '').toLowerCase();
+      if (callerRole !== 'parent' && callerRole !== 'admin') {
+        return res.status(403).json({ error: 'Only parents or administrators can modify another family member\'s Google Calendar sync' });
+      }
     }
     const selections = calendarSelections || calendarIds;
     if (!Array.isArray(selections)) {
       return res.status(400).json({ error: 'calendarSelections or calendarIds array is required' });
     }
-    const result = await updateUserSelectedCalendars(householdId, userId, selections, memberMap);
+    const result = await updateUserSelectedCalendars(householdId, targetUser.id, selections, memberMap);
     if (!result.success) {
       return res.status(400).json({ error: result.error });
     }
@@ -4453,10 +4592,21 @@ app.put('/api/auth/google/calendars', async (req, res) => {
 
 app.post('/api/auth/google/disconnect', (req, res) => {
   try {
-    const householdId = getHouseholdId(req);
+    const authUser = getAuthUser(req)!;
+    const householdId = authUser.householdId;
     const { userId } = req.body;
-    if (!userId) return res.status(400).json({ error: 'userId is required' });
-    const result = disconnectUserGoogleCalendar(householdId, userId);
+    if (!userId || typeof userId !== 'string') return res.status(400).json({ error: 'userId is required' });
+    const targetUser = queryOne<{ id: string; householdId: string }>('SELECT id, householdId FROM users WHERE id = ?', [userId.trim()]);
+    if (!targetUser || targetUser.householdId !== householdId) {
+      return res.status(403).json({ error: 'Forbidden: user does not belong to your household' });
+    }
+    if (targetUser.id !== authUser.id) {
+      const callerRole = (authUser.role || '').toLowerCase();
+      if (callerRole !== 'parent' && callerRole !== 'admin') {
+        return res.status(403).json({ error: 'Only parents or administrators can disconnect another family member\'s Google Calendar' });
+      }
+    }
+    const result = disconnectUserGoogleCalendar(householdId, targetUser.id);
     res.json(result);
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Failed to disconnect Google Calendar' });
@@ -4487,6 +4637,10 @@ app.get('/api/home-assistant/config', (req, res) => {
 
 app.post('/api/home-assistant/test', async (req, res) => {
   try {
+    const authUser = getAuthUser(req);
+    if (!isParentOrAdmin(authUser)) {
+      return res.status(403).json({ error: 'Only parents or administrators can test Home Assistant settings.' });
+    }
     const { haUrl, haToken } = req.body;
     if (!haUrl || !haToken) {
       return res.status(400).json({ error: 'haUrl and haToken are required.' });
@@ -4500,6 +4654,10 @@ app.post('/api/home-assistant/test', async (req, res) => {
 
 app.post('/api/home-assistant/config', async (req, res) => {
   try {
+    const authUser = getAuthUser(req);
+    if (!isParentOrAdmin(authUser)) {
+      return res.status(403).json({ error: 'Only parents or administrators can modify Home Assistant settings.' });
+    }
     const householdId = getHouseholdId(req);
     const { haUrl, haToken, enabled } = req.body;
     if (!haUrl) {
@@ -4514,6 +4672,10 @@ app.post('/api/home-assistant/config', async (req, res) => {
 
 app.delete('/api/home-assistant/config', (req, res) => {
   try {
+    const authUser = getAuthUser(req);
+    if (!isParentOrAdmin(authUser)) {
+      return res.status(403).json({ error: 'Only parents or administrators can remove Home Assistant settings.' });
+    }
     const householdId = getHouseholdId(req);
     const result = deleteHomeAssistantConfig(householdId);
     res.json(result);
@@ -4569,6 +4731,7 @@ app.get('/api/home-assistant/events', (req, res) => {
     'Cache-Control': 'no-cache, no-transform',
     'Connection': 'keep-alive',
     'X-Accel-Buffering': 'no',
+    'Referrer-Policy': 'no-referrer',
   });
 
   if (typeof (res as any).flushHeaders === 'function') {
@@ -4612,7 +4775,10 @@ app.get('/api/home-assistant/image-proxy', async (req, res) => {
 
     const { buffer, contentType } = await proxyHomeAssistantImage(householdId, path);
     res.setHeader('Content-Type', contentType);
-    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'");
+    res.setHeader('Referrer-Policy', 'no-referrer');
     res.send(buffer);
   } catch (err: any) {
     res.status(404).send(err.message || 'Image proxy failed');
@@ -4643,7 +4809,8 @@ app.get('/api/family', (req, res) => {
 });
 
 app.post('/api/family', (req, res) => {
-  const householdId = getHouseholdId(req);
+  const authUser = getAuthUser(req)!;
+  const householdId = authUser.householdId;
   const { action, inviteCode, name, username, avatar, color, role } = req.body;
 
   const sanitizeHandle = (raw: string) => {
@@ -4661,25 +4828,48 @@ app.post('/api/family', (req, res) => {
   };
 
   if (action === 'join_with_code' && inviteCode) {
-    const found = queryOne<{ id: string }>('SELECT id FROM households WHERE inviteCode = ?', [inviteCode.trim().toUpperCase()]);
-    if (!found) return res.status(404).json({ error: 'Invalid invite code' });
-
-    if (name) {
-      const uId = `u_${Date.now()}`;
-      const cleanUsername = sanitizeHandle(username || name);
-      const safeRole = typeof role === 'string' && role.trim().toLowerCase() === 'parent' ? 'Parent' : 'Member';
-      const randomPass = hashPassword(crypto.randomBytes(16).toString('hex'));
-      execute(
-        'INSERT INTO users (id, name, username, email, avatar, color, role, householdId, password) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        [uId, name.trim(), cleanUsername, null, avatar || '👤', color || '#10b981', safeRole, found.id, randomPass]
-      );
+    const inviteKey = `${req.ip || 'ip'}_${authUser.id}`;
+    if (!checkInviteRateLimit(inviteKey)) {
+      return res.status(429).json({
+        error: 'Too many invalid invite code attempts. Please try again in 15 minutes.',
+      });
     }
+
+    const found = queryOne<{ id: string }>('SELECT id FROM households WHERE UPPER(inviteCode) = ?', [
+      String(inviteCode).trim().toUpperCase(),
+    ]);
+    if (!found) {
+      recordFailedInviteAttempt(inviteKey);
+      return res.status(404).json({ error: 'Invalid invite code' });
+    }
+    clearFailedInviteAttempts(inviteKey);
+
+    execute('DELETE FROM user_google_sync WHERE userId = ?', [authUser.id]);
+    execute('UPDATE push_subscriptions SET householdId = ? WHERE userId = ?', [found.id, authUser.id]);
+    execute('UPDATE notification_preferences SET householdId = ? WHERE userId = ?', [found.id, authUser.id]);
+
+    if (name && typeof name === 'string' && name.trim()) {
+      execute('UPDATE users SET householdId = ?, name = ? WHERE id = ?', [found.id, name.trim(), authUser.id]);
+    } else {
+      execute('UPDATE users SET householdId = ? WHERE id = ?', [found.id, authUser.id]);
+    }
+    saveDb();
+
+    const updatedUser = queryOne<any>('SELECT * FROM users WHERE id = ?', [authUser.id]);
     const h = queryOne('SELECT * FROM households WHERE id = ?', [found.id]);
     const m = queryAll('SELECT * FROM users WHERE householdId = ?', [found.id]);
-    return res.json({ household: { ...formatHousehold(h), members: m.map(formatUser) } });
+    const token = createSessionToken(authUser.id, found.id);
+    return res.json({
+      token,
+      user: formatUser(updatedUser),
+      household: { ...formatHousehold(h), members: m.map(formatUser) },
+    });
   }
 
   if (name) {
+    if (!isParentOrAdmin(authUser)) {
+      return res.status(403).json({ error: 'Only parents or administrators can add family members.' });
+    }
     const uId = `u_${Date.now()}`;
     const cleanUsername = sanitizeHandle(username || name);
     const safeRole = typeof role === 'string' && role.trim().toLowerCase() === 'parent' ? 'Parent' : 'Member';
@@ -4694,53 +4884,55 @@ app.post('/api/family', (req, res) => {
   res.status(400).json({ error: 'Invalid request' });
 });
 
-app.delete('/api/family', (req, res) => {
-  const authUser = getAuthUser(req)!;
-  const memberId = req.query.memberId as string;
-  if (!memberId) return res.status(400).json({ error: 'memberId is required' });
-  if (memberId === authUser.id) return res.status(400).json({ error: 'Cannot delete your own active account' });
+function removeHouseholdMember(
+  authUser: { id: string; role: string; householdId: string },
+  memberId: string,
+  missingError: string
+): { status: number; body: Record<string, any> } {
+  if (!memberId) return { status: 400, body: { error: missingError } };
+  if (memberId === authUser.id) return { status: 400, body: { error: 'Cannot delete your own active account' } };
 
   const callerRole = (authUser.role || '').toLowerCase();
   if (callerRole !== 'parent' && callerRole !== 'admin') {
-    return res.status(403).json({ error: 'Only parents or administrators can remove family members' });
+    return { status: 403, body: { error: 'Only parents or administrators can remove family members' } };
   }
 
-  const target = queryOne<{ id: string; householdId: string }>('SELECT id, householdId FROM users WHERE id = ?', [memberId]);
+  const target = queryOne<{ id: string; householdId: string; role: string }>(
+    'SELECT id, householdId, role FROM users WHERE id = ?',
+    [memberId]
+  );
   if (!target || target.householdId !== authUser.householdId) {
-    return res.status(403).json({ error: 'Forbidden: member does not belong to your household' });
+    return { status: 403, body: { error: 'Forbidden: member does not belong to your household' } };
+  }
+  if ((target.role || '').toLowerCase() === 'admin' && !isServerAdmin(authUser)) {
+    return { status: 403, body: { error: 'Forbidden: cannot remove an administrator account' } };
   }
 
+  execute('DELETE FROM user_google_sync WHERE userId = ? AND householdId = ?', [memberId, authUser.householdId]);
+  execute('DELETE FROM push_subscriptions WHERE userId = ? AND householdId = ?', [memberId, authUser.householdId]);
+  execute('DELETE FROM notification_preferences WHERE userId = ? AND householdId = ?', [memberId, authUser.householdId]);
   execute('DELETE FROM users WHERE id = ? AND householdId = ?', [memberId, authUser.householdId]);
   saveDb();
-  res.json({ success: true });
+  return { status: 200, body: { success: true } };
+}
+
+app.delete('/api/family', (req, res) => {
+  const authUser = getAuthUser(req)!;
+  const memberId = typeof req.query.memberId === 'string' ? req.query.memberId : '';
+  const result = removeHouseholdMember(authUser, memberId, 'memberId is required');
+  res.status(result.status).json(result.body);
 });
 
 app.delete('/api/users/:id', (req, res) => {
   const authUser = getAuthUser(req)!;
-  const memberId = req.params.id;
-  if (!memberId) return res.status(400).json({ error: 'User ID is required' });
-  if (memberId === authUser.id) return res.status(400).json({ error: 'Cannot delete your own active account' });
-
-  const callerRole = (authUser.role || '').toLowerCase();
-  if (callerRole !== 'parent' && callerRole !== 'admin') {
-    return res.status(403).json({ error: 'Only parents or administrators can remove family members' });
-  }
-
-  const target = queryOne<{ id: string; householdId: string }>('SELECT id, householdId FROM users WHERE id = ?', [memberId]);
-  if (!target || target.householdId !== authUser.householdId) {
-    return res.status(403).json({ error: 'Forbidden: member does not belong to your household' });
-  }
-
-  execute('DELETE FROM users WHERE id = ? AND householdId = ?', [memberId, authUser.householdId]);
-  saveDb();
-  res.json({ success: true });
+  const result = removeHouseholdMember(authUser, req.params.id || '', 'User ID is required');
+  res.status(result.status).json(result.body);
 });
 
 // Update User Profile
 app.put('/api/users/profile', (req, res) => {
   try {
     const authUser = getAuthUser(req);
-    const householdId = getHouseholdId(req);
     const targetUserId = req.body.userId || authUser?.id;
     if (!targetUserId) {
       return res.status(401).json({ error: 'Unauthorized: missing user identifier' });
@@ -4765,11 +4957,14 @@ app.put('/api/users/profile', (req, res) => {
     }
 
     // Household isolation & permission check: only allow editing self or (if Parent/Admin) members within the same household
-    if (householdId && existing.householdId && existing.householdId !== householdId) {
+    if (!authUser || existing.householdId !== authUser.householdId) {
       return res.status(403).json({ error: 'Forbidden: member belongs to a different household' });
     }
-    const callerRole = (authUser?.role || '').toLowerCase();
-    if (targetUserId !== authUser?.id && callerRole !== 'parent' && callerRole !== 'admin') {
+    if ((existing.role || '').toLowerCase() === 'admin' && !isServerAdmin(authUser)) {
+      return res.status(403).json({ error: 'Forbidden: cannot modify an administrator account' });
+    }
+    const callerRole = (authUser.role || '').toLowerCase();
+    if (targetUserId !== authUser.id && callerRole !== 'parent' && callerRole !== 'admin') {
       return res.status(403).json({ error: 'Forbidden: you can only edit your own profile' });
     }
 
@@ -4797,9 +4992,14 @@ app.put('/api/users/profile', (req, res) => {
     // Never allow privilege escalation to 'admin' via profile update
     let newRole = existing.role || 'Member';
     if (role && typeof role === 'string' && role.trim()) {
-      const requestedRole = role.trim();
-      if (requestedRole.toLowerCase() !== 'admin' && (callerRole === 'parent' || callerRole === 'admin')) {
-        newRole = requestedRole;
+      const lowerRole = role.trim().toLowerCase();
+      if (lowerRole === 'admin' && isServerAdmin(authUser)) {
+        newRole = 'Admin';
+      } else if (
+        (lowerRole === 'parent' || lowerRole === 'member' || lowerRole === 'child') &&
+        (callerRole === 'parent' || callerRole === 'admin')
+      ) {
+        newRole = lowerRole === 'parent' ? 'Parent' : lowerRole === 'child' ? 'Child' : 'Member';
       }
     }
 
@@ -4820,8 +5020,8 @@ app.put('/api/users/profile', (req, res) => {
     }
 
     execute(
-      'UPDATE users SET name = ?, username = ?, email = ?, color = ?, role = ?, password = ?, avatar = ? WHERE id = ?',
-      [newName, newUsername, newEmail, newColor, newRole, newPassword, newAvatar, targetUserId]
+      'UPDATE users SET name = ?, username = ?, email = ?, color = ?, role = ?, password = ?, avatar = ? WHERE id = ? AND householdId = ?',
+      [newName, newUsername, newEmail, newColor, newRole, newPassword, newAvatar, targetUserId, authUser.householdId]
     );
     saveDb();
 
@@ -4877,7 +5077,8 @@ app.post('/api/push', async (req, res) => {
   if (subscription && subscription.endpoint) {
     const id = `sub_${Date.now()}`;
     const now = new Date().toISOString();
-    const effectiveUserId = userId || authUser?.id || null;
+    const effectiveUserId = (userId ? sanitizeHouseholdMemberId(householdId, userId) : null) || authUser?.id || null;
+    execute('DELETE FROM push_subscriptions WHERE endpoint = ?', [subscription.endpoint]);
     execute(
       `INSERT OR REPLACE INTO push_subscriptions (id, endpoint, keys, userId, householdId, createdAt)
        VALUES (?, ?, ?, ?, ?, ?)`,
@@ -4895,11 +5096,11 @@ app.post('/api/push/unsubscribe', (req, res) => {
   const { endpoint, userId } = req.body;
 
   if (endpoint) {
-    execute('DELETE FROM push_subscriptions WHERE endpoint = ?', [endpoint]);
+    execute('DELETE FROM push_subscriptions WHERE endpoint = ? AND householdId = ?', [endpoint, householdId]);
     return res.json({ success: true });
   }
 
-  const targetUserId = userId || authUser?.id;
+  const targetUserId = (userId ? sanitizeHouseholdMemberId(householdId, userId) : null) || authUser?.id;
   if (targetUserId) {
     execute('DELETE FROM push_subscriptions WHERE userId = ? AND householdId = ?', [targetUserId, householdId]);
     return res.json({ success: true });
@@ -4912,18 +5113,29 @@ app.post('/api/push/unsubscribe', (req, res) => {
 app.get('/api/notifications/preferences', (req, res) => {
   const householdId = getHouseholdId(req);
   const authUser = getAuthUser(req);
-  const userId = (req.query.userId as string) || authUser?.id || 'u1';
+  const rawUserId = typeof req.query.userId === 'string' ? req.query.userId : '';
+  const targetUserId = (rawUserId ? sanitizeHouseholdMemberId(householdId, rawUserId) : null) || authUser?.id;
+  if (!targetUserId) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
 
-  const prefs = getNotificationPreferences(userId, householdId);
+  const prefs = getNotificationPreferences(targetUserId, householdId);
   res.json(prefs);
 });
 
 app.put('/api/notifications/preferences', (req, res) => {
   const householdId = getHouseholdId(req);
   const authUser = getAuthUser(req);
-  const userId = req.body.userId || authUser?.id || 'u1';
+  const rawUserId = typeof req.body?.userId === 'string' ? req.body.userId : '';
+  const targetUserId = (rawUserId ? sanitizeHouseholdMemberId(householdId, rawUserId) : null) || authUser?.id;
+  if (!targetUserId) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  if (targetUserId !== authUser?.id && !isParentOrAdmin(authUser)) {
+    return res.status(403).json({ error: 'Only parents or administrators can modify another member\'s notification preferences.' });
+  }
 
-  const saved = saveNotificationPreferences(userId, householdId, req.body);
+  const saved = saveNotificationPreferences(targetUserId, householdId, req.body);
   res.json(saved);
 });
 
@@ -4934,31 +5146,46 @@ function isServerAdmin(user: any): boolean {
   return (user.role || '').toLowerCase() === 'admin';
 }
 
+function formatFeedbackRowForCaller(row: any, caller: any) {
+  let voters: string[] = [];
+  try {
+    voters = row.upvoters ? JSON.parse(row.upvoters) : [];
+    if (!Array.isArray(voters)) voters = [];
+  } catch {
+    voters = [];
+  }
+  const upvotes = typeof row.upvotes === 'number' ? row.upvotes : (voters.length || 0);
+  const hasUpvoted = Boolean(caller?.id && voters.includes(caller.id));
+
+  if (isServerAdmin(caller)) {
+    return {
+      ...row,
+      upvotes,
+      upvoters: voters,
+      hasUpvoted,
+    };
+  }
+
+  const isAuthor = Boolean(caller?.id && caller.id === row.submittedByUserId);
+  return {
+    ...row,
+    submittedByUserId: isAuthor ? row.submittedByUserId : null,
+    submittedByUserEmail: null,
+    householdId: null,
+    householdName: null,
+    upvotes,
+    upvoters: [],
+    hasUpvoted,
+  };
+}
+
 app.get('/api/feedback', (req, res) => {
   const user = getAuthUser(req);
   if (!user) return res.status(401).json({ error: 'Authentication required' });
 
-  // Everyone can see all bug and feature requests
+  // Everyone can see all bug and feature requests (with PII redacted for non-admins)
   const rows = queryAll('SELECT * FROM feedback_requests ORDER BY upvotes DESC, createdAt DESC');
-  
-  // Augment with parsed upvoters and hasUpvoted flag for current user
-  const sanitized = rows.map((r) => {
-    let voters: string[] = [];
-    try {
-      voters = r.upvoters ? JSON.parse(r.upvoters) : [];
-      if (!Array.isArray(voters)) voters = [];
-    } catch {
-      voters = [];
-    }
-    return {
-      ...r,
-      upvotes: typeof r.upvotes === 'number' ? r.upvotes : (voters.length || 0),
-      upvoters: voters,
-      hasUpvoted: voters.includes(user.id),
-    };
-  });
-
-  res.json(sanitized);
+  res.json(rows.map((r) => formatFeedbackRowForCaller(r, user)));
 });
 
 app.post('/api/feedback/vote', (req, res) => {
@@ -4980,16 +5207,13 @@ app.post('/api/feedback/vote', (req, res) => {
   }
 
   const alreadyVotedIndex = voters.indexOf(user.id);
-  let hasUpvoted = false;
 
   if (alreadyVotedIndex >= 0) {
     // Toggle vote off if clicked again (undo vote)
     voters.splice(alreadyVotedIndex, 1);
-    hasUpvoted = false;
   } else {
     // Add vote (strictly once per person)
     voters.push(user.id);
-    hasUpvoted = true;
   }
 
   const nextUpvotes = voters.length;
@@ -5005,12 +5229,7 @@ app.post('/api/feedback/vote', (req, res) => {
   saveDb();
 
   const updated = queryOne<any>('SELECT * FROM feedback_requests WHERE id = ?', [id]);
-  res.json({
-    ...updated,
-    upvotes: nextUpvotes,
-    upvoters: voters,
-    hasUpvoted,
-  });
+  res.json(formatFeedbackRowForCaller(updated, user));
 });
 
 app.post('/api/feedback', (req, res) => {
@@ -5059,12 +5278,7 @@ app.post('/api/feedback', (req, res) => {
   saveDb();
 
   const created = queryOne('SELECT * FROM feedback_requests WHERE id = ?', [id]);
-  res.json({
-    ...created,
-    upvotes: 1,
-    upvoters: user?.id ? [user.id] : [],
-    hasUpvoted: true,
-  });
+  res.json(formatFeedbackRowForCaller(created, user));
 });
 
 app.patch('/api/feedback', async (req, res) => {
@@ -5208,13 +5422,9 @@ app.patch('/api/feedback', async (req, res) => {
   }
 
   res.json({
-    ...updated,
-    upvotes: typeof updated.upvotes === 'number' ? updated.upvotes : voters.length,
-    upvoters: voters,
-    hasUpvoted: voters.includes(user.id),
+    ...formatFeedbackRowForCaller(updated, user),
     pushedToUser,
     pushRecipientCount,
-    submittedByUserName: existing.submittedByUserName,
   });
 });
 
@@ -5245,52 +5455,14 @@ app.delete('/api/feedback', (req, res) => {
 
 // ---------------- ADMIN API ROUTES ----------------
 
-app.get('/api/admin/fs-debug', (req, res) => {
+app.get('/api/admin/db-download', (req, res) => {
   const user = getAuthUser(req);
   if (!user || !isServerAdmin(user)) {
     return res.status(403).json({ error: 'Admin access required.' });
   }
 
-  const result: any = { env: process.env.DATABASE_PATH || '(none)' };
-
-  const scanDir = (dirPath: string) => {
-    try {
-      if (!fs.existsSync(dirPath)) return { exists: false };
-      const entries = fs.readdirSync(dirPath);
-      return entries.map((name) => {
-        try {
-          const full = path.join(dirPath, name);
-          const st = fs.statSync(full);
-          return {
-            name,
-            full,
-            size: st.size,
-            mtime: st.mtime.toISOString(),
-            isDir: st.isDirectory(),
-          };
-        } catch (e: any) {
-          return { name, error: e.message };
-        }
-      });
-    } catch (e: any) {
-      return { error: e.message };
-    }
-  };
-
-  result.varData = scanDir('/var/data');
-  result.var = scanDir('/var');
-  result.data = scanDir('/data');
-  result.project = scanDir('/opt/render/project');
-  result.src = scanDir('/opt/render/project/src');
-  result.cwd = scanDir(process.cwd());
-
-  res.json(result);
-});
-
-app.get('/api/admin/db-download', (req, res) => {
-  const user = getAuthUser(req);
-  if (!user || !isServerAdmin(user)) {
-    return res.status(403).json({ error: 'Admin access required.' });
+  if (process.env.NODE_ENV === 'production' && process.env.ENABLE_ADMIN_DB_EXPORT !== 'true') {
+    return res.status(403).json({ error: 'Database export is disabled in production.' });
   }
 
   const dbPath =
@@ -5302,69 +5474,6 @@ app.get('/api/admin/db-download', (req, res) => {
   }
 
   res.download(dbPath, 'famkit.db');
-});
-
-app.get('/api/admin/db-dump', (req, res) => {
-  const user = getAuthUser(req);
-  if (!user || !isServerAdmin(user)) {
-    return res.status(403).json({ error: 'Admin access required.' });
-  }
-
-  try {
-    const households = queryAll('SELECT * FROM households');
-    const users = queryAll('SELECT id, name, username, email, role, householdId FROM users');
-    const groceryItems = queryAll('SELECT id, name, category, quantity, checked, householdId FROM grocery_items');
-    const aisles = queryAll('SELECT * FROM aisles');
-    const stores = queryAll('SELECT * FROM grocery_stores');
-    const recipes = queryAll('SELECT id, title, category, householdId FROM recipes');
-    const mealPlans = queryAll('SELECT * FROM meal_plans');
-    const inventory = queryAll('SELECT id, name, category, quantity, householdId FROM inventory_items');
-
-    res.json({
-      households,
-      users,
-      groceryCount: groceryItems.length,
-      groceryItems,
-      aisles,
-      stores,
-      recipes,
-      mealPlans,
-      inventory,
-    });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get('/api/admin/db-raw-search', (req, res) => {
-  const user = getAuthUser(req);
-  if (!user || !isServerAdmin(user)) {
-    return res.status(403).json({ error: 'Admin access required.' });
-  }
-
-  const target = (req.query.q as string) || 'coconut';
-  const dbPath =
-    process.env.DATABASE_PATH ||
-    (fs.existsSync('/var/data/famkit.db') ? '/var/data/famkit.db' : path.join(__dirname, '../famkit.db'));
-
-  if (!fs.existsSync(dbPath)) {
-    return res.status(404).json({ error: 'File not found' });
-  }
-  const buf = fs.readFileSync(dbPath);
-  const str = buf.toString('latin1');
-  const matches: any[] = [];
-  let pos = 0;
-  while ((pos = str.indexOf(target, pos)) !== -1) {
-    const start = Math.max(0, pos - 100);
-    const end = Math.min(str.length, pos + 100);
-    matches.push({
-      offset: pos,
-      snippet: str.substring(start, end).replace(/[^\x20-\x7E]/g, '.'),
-    });
-    pos += target.length;
-    if (matches.length >= 20) break;
-  }
-  res.json({ target, matchesCount: matches.length, matches });
 });
 
 // Admin: Overview & Platform Analytics
@@ -5634,6 +5743,17 @@ app.delete('/api/admin/users/:id', (req, res) => {
     return res.status(400).json({ error: 'Cannot delete your own active administrator account.' });
   }
 
+  execute('DELETE FROM user_google_sync WHERE userId = ?', [targetId]);
+  execute('DELETE FROM push_subscriptions WHERE userId = ?', [targetId]);
+  execute('DELETE FROM notification_preferences WHERE userId = ?', [targetId]);
+  execute('DELETE FROM calendar_events WHERE householdId = ? AND assignedMemberId = ? AND isGoogleEvent = 1', [
+    targetUser.householdId,
+    targetId,
+  ]);
+  execute('UPDATE calendar_events SET assignedMemberId = NULL WHERE householdId = ? AND assignedMemberId = ?', [
+    targetUser.householdId,
+    targetId,
+  ]);
   execute('DELETE FROM users WHERE id = ?', [targetId]);
   saveDb();
 
@@ -5658,7 +5778,21 @@ app.delete('/api/admin/households/:id', (req, res) => {
     return res.status(400).json({ error: 'Cannot delete the household you currently belong to.' });
   }
 
+  disconnectHouseholdWebSocket(targetId);
+
   // Delete all data associated with this household
+  execute('DELETE FROM home_assistant_config WHERE householdId = ?', [targetId]);
+  execute('DELETE FROM user_google_sync WHERE householdId = ?', [targetId]);
+  execute('DELETE FROM push_subscriptions WHERE householdId = ?', [targetId]);
+  execute('DELETE FROM notification_preferences WHERE householdId = ?', [targetId]);
+  execute('DELETE FROM weekly_meals WHERE householdId = ?', [targetId]);
+  execute('DELETE FROM meal_logs WHERE householdId = ?', [targetId]);
+  execute('DELETE FROM inventory_items WHERE householdId = ?', [targetId]);
+  execute('DELETE FROM custom_lists WHERE householdId = ?', [targetId]);
+  execute('DELETE FROM grocery_stores WHERE householdId = ?', [targetId]);
+  execute('DELETE FROM grocery_category_preferences WHERE householdId = ?', [targetId]);
+  execute('DELETE FROM grocery_item_history WHERE householdId = ?', [targetId]);
+  execute('DELETE FROM promo_redemptions WHERE householdId = ?', [targetId]);
   execute('DELETE FROM users WHERE householdId = ?', [targetId]);
   execute('DELETE FROM grocery_items WHERE householdId = ?', [targetId]);
   execute('DELETE FROM recipes WHERE householdId = ?', [targetId]);
@@ -5844,10 +5978,18 @@ getDb().then(() => {
     saveDb();
   } catch {}
 
-  app.listen(Number(PORT), '0.0.0.0', () => {
+  const server = app.listen(Number(PORT), '0.0.0.0', () => {
     console.log(`⚡ Homebase server running on http://0.0.0.0:${PORT}`);
     initBackgroundGoogleSync();
     initBackgroundInventoryAlerts(sendPushNotificationToHousehold);
+    initBackgroundHomeAssistantNotifications();
   });
+
+  const sondeToken = (process.env.SONDE_TOKEN || '').trim();
+  const sondePath = (process.env.SONDE_WS_PATH || '/ws').trim() || '/ws';
+  if (sondeToken) {
+    attachSondeAgent(server, { path: sondePath, token: sondeToken });
+    console.log(`🛰️ Sonde agent listening on WebSocket path ${sondePath}`);
+  }
 });
 

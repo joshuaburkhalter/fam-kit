@@ -42,6 +42,24 @@ export const API_HOST =
 
 const BASE_URL = `${API_HOST}/api`;
 
+type AuthUnauthorizedListener = () => void;
+const authUnauthorizedListeners = new Set<AuthUnauthorizedListener>();
+
+export function onAuthUnauthorized(listener: AuthUnauthorizedListener): () => void {
+  authUnauthorizedListeners.add(listener);
+  return () => {
+    authUnauthorizedListeners.delete(listener);
+  };
+}
+
+function notifyAuthUnauthorized() {
+  for (const listener of authUnauthorizedListeners) {
+    try {
+      listener();
+    } catch {}
+  }
+}
+
 type ServerUpdatingListener = (isUpdating: boolean) => void;
 const serverUpdatingListeners = new Set<ServerUpdatingListener>();
 
@@ -64,13 +82,9 @@ export function notifyServerUpdating(isUpdating: boolean): void {
 
 async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
   const token = localStorage.getItem('famkit_auth_token') || '';
-  const userId = localStorage.getItem('famkit_user_id') || '';
-  const householdId = localStorage.getItem('famkit_household_id') || '';
 
   const authHeaders: Record<string, string> = {};
   if (token) authHeaders['Authorization'] = `Bearer ${token}`;
-  if (userId) authHeaders['x-user-id'] = userId;
-  if (householdId) authHeaders['x-household-id'] = householdId;
 
   const customHeaders = options?.headers ? (options.headers as Record<string, string>) : {};
   let res: Response;
@@ -95,7 +109,13 @@ async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
       notifyServerUpdating(true);
     }
     const errorBody = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(errorBody.error || `HTTP error ${res.status}`);
+    if (res.status === 401 && token && !url.startsWith('/auth/login') && !url.startsWith('/auth/register')) {
+      notifyAuthUnauthorized();
+    }
+    const err = new Error(errorBody.error || `HTTP error ${res.status}`) as Error & { status?: number; code?: string };
+    err.status = res.status;
+    if (errorBody.code) err.code = errorBody.code;
+    throw err;
   }
 
   return res.json();
@@ -243,21 +263,39 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ action: 'join_with_code', inviteCode, name: userName }),
     });
+    const household = {
+      ...res.household,
+      id: res.household.id,
+      name: res.household.name,
+      invite_code: res.household.invite_code || res.household.inviteCode,
+      created_at: res.household.created_at || res.household.createdAt,
+    };
+    const user = res.user
+      ? {
+          ...res.user,
+          household_id: res.user.household_id || res.user.householdId || res.household.id,
+          avatar_color: res.user.avatar_color || res.user.avatar || '#10b981',
+          created_at: res.user.created_at || res.user.createdAt || '',
+        }
+      : {
+          id: res.household.members?.[0]?.id || 'u1',
+          household_id: res.household.id,
+          name: userName,
+          avatar_color: '#10b981',
+          role: 'member' as const,
+          created_at: '',
+        };
+    if (typeof localStorage !== 'undefined') {
+      if (res.token) localStorage.setItem('famkit_auth_token', res.token);
+      if (user?.id) localStorage.setItem('famkit_user_id', user.id);
+      if (household?.id) localStorage.setItem('famkit_household_id', household.id);
+      localStorage.setItem('famkit_household', JSON.stringify(household));
+      localStorage.setItem('famkit_current_user', JSON.stringify(user));
+    }
     return {
-      household: {
-        id: res.household.id,
-        name: res.household.name,
-        invite_code: res.household.inviteCode,
-        created_at: res.household.createdAt,
-      },
-      user: {
-        id: res.household.members?.[0]?.id || 'u1',
-        household_id: res.household.id,
-        name: userName,
-        avatar_color: '#10b981',
-        role: 'member' as const,
-        created_at: '',
-      },
+      token: res.token,
+      household,
+      user,
     };
   },
 
@@ -567,7 +605,6 @@ export const api = {
   ) => {
     return fetchJson<{ success: boolean; count: number; multiplier: number }>('/grocery/recipe-batch', {
       method: 'POST',
-      headers: householdId ? { 'x-household-id': householdId } : undefined,
       body: JSON.stringify({ recipeTitle, multiplier, ingredients }),
     });
   },
@@ -814,7 +851,6 @@ export const api = {
         coverImageIndex,
         apiKey,
       }),
-      headers: householdId ? { 'x-household-id': householdId } : undefined,
     });
     return normalizeDbRecipe(res.recipe);
   },
@@ -858,7 +894,6 @@ export const api = {
       `/grocery?recipeTitle=${encodeURIComponent(recipeTitle.trim())}`,
       {
         method: 'DELETE',
-        headers: householdId ? { 'x-household-id': householdId } : undefined,
       }
     );
   },
@@ -1248,7 +1283,6 @@ export const api = {
     const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Chicago';
     return fetchJson<{ success: boolean; count: number; events: CalendarEvent[] }>('/calendar/batch', {
       method: 'POST',
-      headers: householdId ? { 'x-household-id': householdId } : undefined,
       body: JSON.stringify({
         events: events.map((ev) => ({
           ...ev,
@@ -1279,7 +1313,6 @@ export const api = {
 
     const res = await fetchJson<any>('/calendar', {
       method: 'PATCH',
-      headers: householdId ? { 'x-household-id': householdId } : undefined,
       body: JSON.stringify({
         id,
         title: data.title,
@@ -1816,31 +1849,28 @@ export const api = {
     return fetchJson<{ states: HomeAssistantEntity[] }>('/home-assistant/states');
   },
 
-  getHomeAssistantImageUrl: (path?: string, householdId?: string): string => {
+  getHomeAssistantImageUrl: (path?: string, _householdId?: string): string => {
     if (!path) return '';
     if (path.startsWith('data:image')) return path;
     const token = typeof localStorage !== 'undefined' ? localStorage.getItem('famkit_auth_token') || '' : '';
     const params = new URLSearchParams();
     params.set('path', path);
     if (token) params.set('token', token);
-    if (householdId) params.set('householdId', householdId);
     return `${BASE_URL}/home-assistant/image-proxy?${params.toString()}`;
   },
 
-  getHomeAssistantEventsUrl: (householdId?: string): string => {
+  getHomeAssistantEventsUrl: (_householdId?: string): string => {
     const token = typeof localStorage !== 'undefined' ? localStorage.getItem('famkit_auth_token') || '' : '';
     const params = new URLSearchParams();
     if (token) params.set('token', token);
-    if (householdId) params.set('householdId', householdId);
     const qs = params.toString();
     return `${BASE_URL}/home-assistant/events${qs ? `?${qs}` : ''}`;
   },
 
-  getGroceryEventsUrl: (householdId?: string): string => {
+  getGroceryEventsUrl: (_householdId?: string): string => {
     const token = typeof localStorage !== 'undefined' ? localStorage.getItem('famkit_auth_token') || '' : '';
     const params = new URLSearchParams();
     if (token) params.set('token', token);
-    if (householdId) params.set('householdId', householdId);
     const qs = params.toString();
     return `${BASE_URL}/grocery/events${qs ? `?${qs}` : ''}`;
   },

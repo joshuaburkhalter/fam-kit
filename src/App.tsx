@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { PWAProvider } from './context/PWAContext';
 import { Navbar } from './components/Navbar';
 import { MobileNav } from './components/MobileNav';
@@ -96,10 +96,20 @@ export const AppContent: React.FC = () => {
     return { [init]: true };
   });
   const tabScrollPositions = useRef<Record<string, number>>({});
+  const pendingScrollRef = useRef<number | null>(null);
 
-  useEffect(() => {
-    setVisitedTabs((prev) => (prev[activeTab] ? prev : { ...prev, [activeTab]: true }));
+  useLayoutEffect(() => {
+    if (pendingScrollRef.current !== null && typeof window !== 'undefined') {
+      const targetY = pendingScrollRef.current;
+      pendingScrollRef.current = null;
+      window.scrollTo({ top: targetY, left: 0, behavior: 'instant' as ScrollBehavior });
+    }
   }, [activeTab]);
+
+  const handleOpenPricing = useCallback(() => {
+    window.history.pushState({}, '', '/pricing');
+    setOverlayView('pricing');
+  }, []);
   const [overlayView, setOverlayView] = useState<'privacy' | 'terms' | 'pricing' | null>(resolveInitialOverlayView);
   const [stripeSuccessMessage, setStripeSuccessMessage] = useState<string | null>(null);
   const [showAuthModal, setShowAuthModal] = useState<boolean>(() => {
@@ -142,11 +152,9 @@ export const AppContent: React.FC = () => {
       tabScrollPositions.current[activeTab] = window.scrollY;
     }
 
+    pendingScrollRef.current = tabScrollPositions.current[tab] || 0;
+    setVisitedTabs((prev) => (prev[tab] ? prev : { ...prev, [tab]: true }));
     setActiveTabState(tab);
-
-    // Restore scroll offset for the target tab (or top if not previously scrolled)
-    const targetScrollY = tabScrollPositions.current[tab] || 0;
-    window.scrollTo({ top: targetScrollY, left: 0, behavior: 'instant' as ScrollBehavior });
 
     try {
       localStorage.setItem(LAST_TAB_KEY, tab);
@@ -245,8 +253,8 @@ export const AppContent: React.FC = () => {
           try {
             localStorage.setItem(LAST_TAB_KEY, targetTab);
           } catch {}
-          const targetScrollY = tabScrollPositions.current[targetTab] || 0;
-          window.scrollTo({ top: targetScrollY, left: 0, behavior: 'instant' as ScrollBehavior });
+          pendingScrollRef.current = tabScrollPositions.current[targetTab] || 0;
+          setVisitedTabs((prev) => (prev[targetTab] ? prev : { ...prev, [targetTab]: true }));
           return targetTab;
         }
         return prev;
@@ -418,11 +426,6 @@ export const AppContent: React.FC = () => {
       </div>
     );
   }
-
-  const handleOpenPricing = () => {
-    window.history.pushState({}, '', '/pricing');
-    setOverlayView('pricing');
-  };
 
   return (
     <div className="min-h-screen bg-background text-slate-100 flex flex-col selection:bg-emerald-500/30 selection:text-emerald-300">

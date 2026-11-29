@@ -31,13 +31,14 @@ import {
   Battery,
   DoorClosed,
   DoorOpen,
+  Bell,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { usePWA } from '../context/PWAContext';
 import { HomeAssistantEntity } from '../types';
 import { EntityDetailDrawer } from '../components/smart-home/EntityDetailDrawer';
 import { ManageControlsModal } from '../components/smart-home/ManageControlsModal';
-import { EditEntityModal, getCustomIconComponent } from '../components/smart-home/EditEntityModal';
+import { EditEntityDrawer, getCustomIconComponent } from '../components/smart-home/EditEntityDrawer';
 import { EntityCustomization } from '../types';
 import { useRegisterFab } from '../context/ActionFabContext';
 
@@ -1109,8 +1110,15 @@ export const SmartHomePage: React.FC = () => {
           <h4 className="text-[11px] sm:text-xs font-bold text-white truncate block group-hover:text-emerald-300 transition-colors leading-tight">
             {displayName}
           </h4>
-          <div className="text-[10px] sm:text-[11px] font-medium text-slate-400 truncate mt-0.5 capitalize">
-            {stateDisplay}
+          <div className="flex items-center justify-between gap-1 mt-0.5">
+            <div className="text-[10px] sm:text-[11px] font-medium text-slate-400 truncate capitalize">
+              {stateDisplay}
+            </div>
+            {custom?.notifyOnStateChange && (
+              <span title="Status change notifications enabled" className="shrink-0">
+                <Bell className="w-3 h-3 text-emerald-400" />
+              </span>
+            )}
           </div>
         </div>
       </div>
@@ -1438,8 +1446,8 @@ export const SmartHomePage: React.FC = () => {
       />
 
       {/* Manage / Show-Hide Controls Modal */}
-      {/* Edit Entity Customization Modal (Triggered on Long Press or Right Click) */}
-      <EditEntityModal
+      {/* Edit Entity Customization Drawer (Triggered on Long Press or Right Click) */}
+      <EditEntityDrawer
         isOpen={Boolean(editingEntity)}
         entity={editingEntity}
         currentCustomization={editingEntity ? entityCustomizations[editingEntity.entity_id] : undefined}

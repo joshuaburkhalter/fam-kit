@@ -72,9 +72,13 @@ async function convertViaServer(
     reader.readAsDataURL(fileOrBlob);
   });
 
+  const token = typeof localStorage !== 'undefined' ? localStorage.getItem('famkit_auth_token') || '' : '';
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
   const res = await fetch(`${API_HOST}/api/convert-image`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify({
       imageBase64: base64,
       maxWidth,

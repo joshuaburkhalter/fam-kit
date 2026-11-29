@@ -23,7 +23,7 @@ const AVATAR_COLORS = [
 ];
 
 export const FamilyPage: React.FC = () => {
-  const { household, users, currentUser, refreshHouseholdsAndUsers } =
+  const { household, users, currentUser, setHousehold, refreshHouseholdsAndUsers } =
     usePWA();
   const [newMemberName, setNewMemberName] = useState('');
   const [newMemberUsername, setNewMemberUsername] = useState('');
@@ -99,6 +99,7 @@ export const FamilyPage: React.FC = () => {
         joinInviteCode.trim().toUpperCase(),
         joinUserName.trim()
       );
+      setHousehold(res.household as any);
       await refreshHouseholdsAndUsers();
       setFeedback(`Joined household: ${res.household.name}!`);
       setJoinInviteCode('');

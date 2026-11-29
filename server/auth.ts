@@ -1,24 +1,27 @@
 import crypto from 'crypto';
+import { getOrCreateAppSecret } from './db.js';
 
 const TOKEN_PREFIX = 'hb1';
 const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const OAUTH_STATE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 
-let ephemeralSecret: string | null = null;
+let cachedDbSecret: string | null = null;
+let loggedDbSecretNotice = false;
 
 export function getAuthSecret(): string {
   const envSecret = (process.env.AUTH_SECRET || process.env.SESSION_SECRET || '').trim();
   if (envSecret) return envSecret;
 
-  if (!ephemeralSecret) {
-    ephemeralSecret = crypto.randomBytes(32).toString('hex');
-    if (process.env.NODE_ENV === 'production') {
-      console.warn(
-        '[SECURITY WARNING] AUTH_SECRET is not set in production. Sessions will invalidate on server restart. Set AUTH_SECRET in your environment variables.'
+  if (!cachedDbSecret) {
+    cachedDbSecret = getOrCreateAppSecret('auth_secret');
+    if (process.env.NODE_ENV === 'production' && !loggedDbSecretNotice) {
+      loggedDbSecretNotice = true;
+      console.info(
+        '[Auth] Using persistent DB-backed auth_secret; setting AUTH_SECRET in environment variables is recommended for additional defense-in-depth.'
       );
     }
   }
-  return ephemeralSecret;
+  return cachedDbSecret;
 }
 
 export function hashPassword(password: string): string {
